@@ -1,0 +1,95 @@
+"""Entrenamiento (manual/periódico). Random Forest con pesos de clase para ambas clases,
+umbral elegido en validación (max F2) y métricas reportadas en test (AUC-PR, recall, precisión).
+Nota: GBTClassifier no admite `thresholds`; por eso el umbral se aplica manualmente sobre P(clase 1)."""
+import sys, json
+from awsglue.utils import getResolvedOptions
+from pyspark.context import SparkContext
+from awsglue.context import GlueContext
+from awsglue.job import Job
+from pyspark.sql import functions as F
+from pyspark.ml import Pipeline
+from pyspark.ml.feature import StringIndexer, OneHotEncoder, VectorAssembler
+from pyspark.ml.classification import RandomForestClassifier
+from pyspark.ml.evaluation import BinaryClassificationEvaluator
+from pyspark.ml.functions import vector_to_array
+
+args = getResolvedOptions(sys.argv, ["JOB_NAME", "BUCKET"])
+B = args["BUCKET"]
+glueContext = GlueContext(SparkContext())
+spark = glueContext.spark_session
+job = Job(glueContext)
+job.init(args["JOB_NAME"], args)
+
+# ===== AJUSTAR A TUS COLUMNAS REALES =====
+LABEL_COL = "ETIQUETA_RIESGO"                     # 1 = positivo (≈20%). No incluirla como feature.
+CAT_COLS  = ["grupo_edad", "sexo_norm", "tipo_dm_cod", "DEPARTAMENTO"]
+BIN_COLS  = ["con_hipertension", "con_obesidad", "con_salud_mental"]
+MODEL_VERSION = "rf_riesgo_sis_v1"
+# =========================================
+
+MODEL_PATH = f"s3://{B}/models/{MODEL_VERSION}/pipeline/"
+df = (spark.read.parquet(f"s3://{B}/silver/sis/afiliados_limpio/")
+      .withColumn("label", F.col(LABEL_COL).cast("double"))
+      .dropna(subset=["label"] + CAT_COLS + BIN_COLS))
+for c in BIN_COLS:
+    df = df.withColumn(c, F.col(c).cast("double"))
+
+# Split 70/15/15 (entrenamiento / validación para umbral / test final)
+train, val, test = df.randomSplit([0.70, 0.15, 0.15], seed=42)
+
+# Pesos de clase calculados SOLO con train: N / (2 * N_clase) para cada clase
+n = train.count()
+n_pos = train.filter("label = 1").count()
+n_neg = n - n_pos
+w_pos, w_neg = n / (2.0 * n_pos), n / (2.0 * n_neg)
+train = train.withColumn("peso", F.when(F.col("label") == 1, w_pos).otherwise(w_neg))
+
+idx = [StringIndexer(inputCol=c, outputCol=f"{c}_idx", handleInvalid="keep") for c in CAT_COLS]
+ohe = OneHotEncoder(inputCols=[f"{c}_idx" for c in CAT_COLS],
+                    outputCols=[f"{c}_ohe" for c in CAT_COLS], handleInvalid="keep")
+asm = VectorAssembler(inputCols=[f"{c}_ohe" for c in CAT_COLS] + BIN_COLS, outputCol="features")
+rf = RandomForestClassifier(labelCol="label", featuresCol="features", weightCol="peso",
+                            numTrees=150, maxDepth=8, seed=42)
+model = Pipeline(stages=idx + [ohe, asm, rf]).fit(train)
+
+def con_prob(d):
+    return model.transform(d).withColumn("p1", vector_to_array("probability")[1])
+
+# Umbral que maximiza F2 (prioriza recall sin destruir precisión) en validación
+vp = con_prob(val).select("label", "p1").cache()
+grid = [round(x * 0.05, 2) for x in range(1, 20)]
+aggs = []
+for t in grid:
+    k = str(t).replace(".", "_")
+    aggs += [F.sum(F.when((F.col("p1") >= t) & (F.col("label") == 1), 1).otherwise(0)).alias(f"tp_{k}"),
+             F.sum(F.when((F.col("p1") >= t) & (F.col("label") == 0), 1).otherwise(0)).alias(f"fp_{k}"),
+             F.sum(F.when((F.col("p1") < t) & (F.col("label") == 1), 1).otherwise(0)).alias(f"fn_{k}")]
+r = vp.agg(*aggs).first().asDict()
+
+def prf(tp, fp, fn, beta=2.0):
+    p = tp / (tp + fp) if tp + fp else 0.0
+    rc = tp / (tp + fn) if tp + fn else 0.0
+    f = (1 + beta**2) * p * rc / (beta**2 * p + rc) if p + rc else 0.0
+    return p, rc, f
+
+best_t = max(grid, key=lambda t: prf(*[r[f"{m}_{str(t).replace('.', '_')}"] for m in ("tp", "fp", "fn")])[2])
+
+# Métricas finales en TEST
+tp_df = con_prob(test).cache()
+ev = lambda m: BinaryClassificationEvaluator(labelCol="label", rawPredictionCol="rawPrediction",
+                                             metricName=m).evaluate(tp_df)
+pred = F.when(F.col("p1") >= best_t, 1).otherwise(0)
+row = tp_df.agg(
+    F.sum(F.when((pred == 1) & (F.col("label") == 1), 1).otherwise(0)).alias("tp"),
+    F.sum(F.when((pred == 1) & (F.col("label") == 0), 1).otherwise(0)).alias("fp"),
+    F.sum(F.when((pred == 0) & (F.col("label") == 1), 1).otherwise(0)).alias("fn")).first()
+p, rc, f2 = prf(row.tp, row.fp, row.fn)
+metrics = {"modelo": MODEL_VERSION, "umbral_alto": best_t, "umbral_medio": round(best_t / 2, 3),
+           "w_pos": w_pos, "w_neg": w_neg, "auc_roc": ev("areaUnderROC"), "auc_pr": ev("areaUnderPR"),
+           "precision": p, "recall": rc, "f2": f2, "tp": row.tp, "fp": row.fp, "fn": row.fn}
+print(json.dumps(metrics, indent=2))
+
+model.write().overwrite().save(MODEL_PATH)
+(spark.createDataFrame([tuple(metrics.values())], list(metrics.keys()))
+ .coalesce(1).write.mode("overwrite").json(f"s3://{B}/models/{MODEL_VERSION}/metricas/"))
+job.commit()

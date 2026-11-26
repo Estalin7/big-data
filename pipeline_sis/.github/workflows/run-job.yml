@@ -1,0 +1,42 @@
+name: Ejecutar job de Glue (manual)
+on:
+  workflow_dispatch:
+    inputs:
+      job_name:
+        description: "Job a ejecutar"
+        type: choice
+        options: [sis-02-metricas-mimic, sis-03-entrenamiento-rf, sis-01-ingesta-silver, sis-04-inferencia-gold]
+      fecha_corte:
+        description: "Solo para sis-04: reprocesar un corte (YYYY-MM-DD). Vacío = cortes pendientes"
+        required: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Lanzar y esperar
+        run: |
+          ARGS=""
+          if [ -n "${{ inputs.fecha_corte }}" ] && [ "${{ inputs.job_name }}" = "sis-04-inferencia-gold" ]; then
+            ARGS="--arguments={\"--FECHA_CORTE\":\"${{ inputs.fecha_corte }}\"}"
+          fi
+          RUN=$(aws glue start-job-run --job-name "${{ inputs.job_name }}" $ARGS --query JobRunId --output text)
+          echo "JobRunId: $RUN"
+          while true; do
+            S=$(aws glue get-job-run --job-name "${{ inputs.job_name }}" --run-id "$RUN" --query JobRun.JobRunState --output text)
+            echo "estado: $S"
+            case "$S" in
+              SUCCEEDED) exit 0 ;;
+              FAILED|ERROR|TIMEOUT|STOPPED) aws glue get-job-run --job-name "${{ inputs.job_name }}" --run-id "$RUN" --query JobRun.ErrorMessage --output text; exit 1 ;;
+            esac
+            sleep 30
+          done

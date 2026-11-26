@@ -1,0 +1,2 @@
+# Solo errores reales (sintaxis y pyflakes); el estilo de imports no bloquea el CI
+lint.select = ["E9", "F"]

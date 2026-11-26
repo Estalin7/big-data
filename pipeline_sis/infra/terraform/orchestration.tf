@@ -1,0 +1,106 @@
+# CSV nuevo en raw/sis/afiliados/  ->  EventBridge  ->  Step Functions  ->  Glue 01 (Silver) -> Glue 04 (Gold)
+data "aws_iam_policy_document" "sfn_trust" {
+  statement {
+    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "Service"
+      identifiers = ["states.amazonaws.com"]
+    }
+  }
+}
+
+data "aws_iam_policy_document" "sfn_perms" {
+  statement {
+    actions   = ["glue:StartJobRun", "glue:GetJobRun", "glue:GetJobRuns", "glue:BatchStopJobRun"]
+    resources = [for j in aws_glue_job.this : j.arn]
+  }
+}
+
+resource "aws_iam_role" "sfn" {
+  name               = "sis-pipeline-sfn"
+  assume_role_policy = data.aws_iam_policy_document.sfn_trust.json
+}
+
+resource "aws_iam_role_policy" "sfn" {
+  role   = aws_iam_role.sfn.id
+  policy = data.aws_iam_policy_document.sfn_perms.json
+}
+
+resource "aws_sfn_state_machine" "incremental" {
+  name     = "sis-incremental-pipeline"
+  role_arn = aws_iam_role.sfn.arn
+
+  definition = jsonencode({
+    Comment = "Ingesta incremental SIS -> inferencia -> Gold"
+    StartAt = "IngestaSilver"
+    States = {
+      IngestaSilver = {
+        Type       = "Task"
+        Resource   = "arn:aws:states:::glue:startJobRun.sync"
+        Parameters = { JobName = aws_glue_job.this["sis-01-ingesta-silver"].name }
+        ResultPath = null
+        Retry = [{
+          ErrorEquals     = ["Glue.ConcurrentRunsExceededException"]
+          IntervalSeconds = 60
+          MaxAttempts     = 10
+          BackoffRate     = 1.5
+        }]
+        Next = "InferenciaGold"
+      }
+      InferenciaGold = {
+        Type       = "Task"
+        Resource   = "arn:aws:states:::glue:startJobRun.sync"
+        Parameters = { JobName = aws_glue_job.this["sis-04-inferencia-gold"].name }
+        ResultPath = null
+        Retry = [{
+          ErrorEquals     = ["Glue.ConcurrentRunsExceededException"]
+          IntervalSeconds = 60
+          MaxAttempts     = 10
+          BackoffRate     = 1.5
+        }]
+        End = true
+      }
+    }
+  })
+}
+
+resource "aws_cloudwatch_event_rule" "nuevo_corte" {
+  name = "sis-nuevo-corte-csv"
+  event_pattern = jsonencode({
+    source        = ["aws.s3"]
+    "detail-type" = ["Object Created"]
+    detail = {
+      bucket = { name = [aws_s3_bucket.lake.id] }
+      object = { key = [{ prefix = "raw/sis/afiliados/" }] }
+    }
+  })
+}
+
+data "aws_iam_policy_document" "events_trust" {
+  statement {
+    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "Service"
+      identifiers = ["events.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role" "events" {
+  name               = "sis-eventbridge-start-sfn"
+  assume_role_policy = data.aws_iam_policy_document.events_trust.json
+}
+
+resource "aws_iam_role_policy" "events" {
+  role = aws_iam_role.events.id
+  policy = jsonencode({
+    Version   = "2012-10-17"
+    Statement = [{ Effect = "Allow", Action = "states:StartExecution", Resource = aws_sfn_state_machine.incremental.arn }]
+  })
+}
+
+resource "aws_cloudwatch_event_target" "sfn" {
+  rule     = aws_cloudwatch_event_rule.nuevo_corte.name
+  arn      = aws_sfn_state_machine.incremental.arn
+  role_arn = aws_iam_role.events.arn
+}
