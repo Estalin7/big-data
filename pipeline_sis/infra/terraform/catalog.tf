@@ -11,12 +11,18 @@ locals {
         { name = "codigo_anonimizado", type = "string" },
         { name = "territorio_id", type = "bigint" },
         { name = "perfil_id", type = "bigint" },
+        { name = "grupo_edad", type = "string" },
+        { name = "sexo_norm", type = "string" },
+        { name = "tipo_dm_cod", type = "string" },
         { name = "con_hipertension", type = "double" },
         { name = "con_obesidad", type = "double" },
         { name = "con_salud_mental", type = "double" },
+        { name = "hospitalizado", type = "int" },
         { name = "prob_riesgo", type = "double" },
         { name = "nivel_riesgo", type = "string" },
+        { name = "tasa_reingreso_30d_ref", type = "double" },
         { name = "estancia_media_ref", type = "double" },
+        { name = "sin_ref_mimic", type = "int" },
         { name = "modelo_version", type = "string" },
         { name = "fecha_proceso", type = "timestamp" },
       ]
@@ -44,14 +50,16 @@ locals {
       columns = [
         { name = "grupo_edad", type = "string" },
         { name = "sexo_norm", type = "string" },
-        { name = "tipo_dm_cod", type = "string" },
-        { name = "con_hipertension", type = "double" },
-        { name = "con_obesidad", type = "double" },
-        { name = "con_salud_mental", type = "double" },
         { name = "n_pacientes", type = "bigint" },
         { name = "n_admisiones", type = "bigint" },
+        { name = "n_indice", type = "bigint" },
+        { name = "n_reingresos_30d", type = "bigint" },
         { name = "estancia_media_dias", type = "double" },
         { name = "tasa_mortalidad_hosp", type = "double" },
+        { name = "prev_hipertension", type = "double" },
+        { name = "prev_obesidad", type = "double" },
+        { name = "prev_salud_mental", type = "double" },
+        { name = "tasa_reingreso_30d", type = "double" },
         { name = "perfil_id", type = "bigint" },
       ]
     }
@@ -112,6 +120,7 @@ resource "aws_athena_workgroup" "sis" {
   force_destroy = true
   configuration {
     enforce_workgroup_configuration = true
+    bytes_scanned_cutoff_per_query  = 1073741824 # 1 GB: ninguna consulta del dashboard debería pasar de esto
     result_configuration {
       output_location = "s3://${aws_s3_bucket.lake.id}/athena-results/"
       encryption_configuration { encryption_option = "SSE_S3" }

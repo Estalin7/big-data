@@ -1,6 +1,12 @@
 """Entrenamiento (manual/periódico). Random Forest con pesos de clase para ambas clases,
 umbral elegido en validación (max F2) y métricas reportadas en test (AUC-PR, recall, precisión).
-Nota: GBTClassifier no admite `thresholds`; por eso el umbral se aplica manualmente sobre P(clase 1)."""
+
+Variable objetivo (OE03 del informe): hospitalizado = 1 si el afiliado tuvo al menos una atención hospitalaria
+en el trimestre (CANT_ATENCIONES_HOSP > 0). Es el evento de la línea base: 8 185 de 539 286 (1.52 %).
+Fuga de información: CANT_ATENCIONES_HOSP, DIAS_HOSP, VALOR_NETO_HOSP, CANT_ATENCIONES, VALOR_NETO y
+NIVEL_ULT_ATE describen la atención del MISMO trimestre (incluida la hospitalización), por eso no son predictores.
+Modelo base del informe (4.2): regresión logística. Este Random Forest es el candidato a modelo definitivo (4.3).
+El umbral se aplica manualmente sobre P(clase 1)."""
 import sys, json
 from awsglue.utils import getResolvedOptions
 from pyspark.context import SparkContext
@@ -20,18 +26,17 @@ spark = glueContext.spark_session
 job = Job(glueContext)
 job.init(args["JOB_NAME"], args)
 
-# ===== AJUSTAR A TUS COLUMNAS REALES =====
-LABEL_COL = "ETIQUETA_RIESGO"                     # 1 = positivo (≈20%). No incluirla como feature.
+LABEL_COL = "hospitalizado"                       # derivada en el job 01; nunca se usa como feature
 CAT_COLS  = ["grupo_edad", "sexo_norm", "tipo_dm_cod", "DEPARTAMENTO"]
 BIN_COLS  = ["con_hipertension", "con_obesidad", "con_salud_mental"]
+NUM_COLS  = ["EDAD"]
 MODEL_VERSION = "rf_riesgo_sis_v1"
-# =========================================
 
 MODEL_PATH = f"s3://{B}/models/{MODEL_VERSION}/pipeline/"
 df = (spark.read.parquet(f"s3://{B}/silver/sis/afiliados_limpio/")
       .withColumn("label", F.col(LABEL_COL).cast("double"))
-      .dropna(subset=["label"] + CAT_COLS + BIN_COLS))
-for c in BIN_COLS:
+      .dropna(subset=["label"] + CAT_COLS + BIN_COLS + NUM_COLS))
+for c in BIN_COLS + NUM_COLS:
     df = df.withColumn(c, F.col(c).cast("double"))
 
 # Split 70/15/15 (entrenamiento / validación para umbral / test final)
@@ -41,13 +46,16 @@ train, val, test = df.randomSplit([0.70, 0.15, 0.15], seed=42)
 n = train.count()
 n_pos = train.filter("label = 1").count()
 n_neg = n - n_pos
+if n_pos == 0:
+    raise ValueError("No hay casos positivos (hospitalizado = 1) en entrenamiento.")
 w_pos, w_neg = n / (2.0 * n_pos), n / (2.0 * n_neg)
+print(f"train={n} positivos={n_pos} ({100.0 * n_pos / n:.2f} %) w_pos={w_pos:.2f} w_neg={w_neg:.3f}")
 train = train.withColumn("peso", F.when(F.col("label") == 1, w_pos).otherwise(w_neg))
 
 idx = [StringIndexer(inputCol=c, outputCol=f"{c}_idx", handleInvalid="keep") for c in CAT_COLS]
 ohe = OneHotEncoder(inputCols=[f"{c}_idx" for c in CAT_COLS],
                     outputCols=[f"{c}_ohe" for c in CAT_COLS], handleInvalid="keep")
-asm = VectorAssembler(inputCols=[f"{c}_ohe" for c in CAT_COLS] + BIN_COLS, outputCol="features")
+asm = VectorAssembler(inputCols=[f"{c}_ohe" for c in CAT_COLS] + BIN_COLS + NUM_COLS, outputCol="features")
 rf = RandomForestClassifier(labelCol="label", featuresCol="features", weightCol="peso",
                             numTrees=150, maxDepth=8, seed=42)
 model = Pipeline(stages=idx + [ohe, asm, rf]).fit(train)
@@ -82,11 +90,13 @@ pred = F.when(F.col("p1") >= best_t, 1).otherwise(0)
 row = tp_df.agg(
     F.sum(F.when((pred == 1) & (F.col("label") == 1), 1).otherwise(0)).alias("tp"),
     F.sum(F.when((pred == 1) & (F.col("label") == 0), 1).otherwise(0)).alias("fp"),
-    F.sum(F.when((pred == 0) & (F.col("label") == 1), 1).otherwise(0)).alias("fn")).first()
+    F.sum(F.when((pred == 0) & (F.col("label") == 1), 1).otherwise(0)).alias("fn"),
+    F.sum(F.when((pred == 0) & (F.col("label") == 0), 1).otherwise(0)).alias("tn")).first()
 p, rc, f2 = prf(row.tp, row.fp, row.fn)
-metrics = {"modelo": MODEL_VERSION, "umbral_alto": best_t, "umbral_medio": round(best_t / 2, 3),
-           "w_pos": w_pos, "w_neg": w_neg, "auc_roc": ev("areaUnderROC"), "auc_pr": ev("areaUnderPR"),
-           "precision": p, "recall": rc, "f2": f2, "tp": row.tp, "fp": row.fp, "fn": row.fn}
+metrics = {"modelo": MODEL_VERSION, "etiqueta": LABEL_COL, "umbral_alto": best_t, "umbral_medio": round(best_t / 2, 3),
+           "tasa_positivos_train": n_pos / n, "w_pos": w_pos, "w_neg": w_neg,
+           "auc_roc": ev("areaUnderROC"), "auc_pr": ev("areaUnderPR"),
+           "precision": p, "recall": rc, "f2": f2, "tp": row.tp, "fp": row.fp, "fn": row.fn, "tn": row.tn}
 print(json.dumps(metrics, indent=2))
 
 model.write().overwrite().save(MODEL_PATH)

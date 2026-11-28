@@ -1,5 +1,9 @@
 """Silver -> Gold. Aplica el PipelineModel a los cortes de Silver que aún no están en Gold
-(o a uno específico con --FECHA_CORTE) y escribe fact/dim. Idempotente."""
+(o a uno específico con --FECHA_CORTE) y escribe fact/dim. Idempotente.
+
+Integración SIS–MIMIC (3.3 del informe): LEFT JOIN por perfil (grupo_edad, sexo_norm) contra las métricas MIMIC
+con soporte >= 30 pacientes. Sin perfil equivalente => tasa_reingreso_30d_ref = NULL y sin_ref_mimic = 1
+(no se imputa ningún valor)."""
 import sys
 from awsglue.utils import getResolvedOptions
 from pyspark.context import SparkContext
@@ -19,8 +23,9 @@ job = Job(glueContext)
 job.init(args["JOB_NAME"], args)
 
 MODEL_VERSION = "rf_riesgo_sis_v1"
-TERR_COLS = ["DEPARTAMENTO", "PROVINCIA", "DISTRITO"]            # ajustar a tu esquema
-PERFIL_KEYS = ["grupo_edad", "sexo_norm", "tipo_dm_cod", "con_hipertension", "con_obesidad", "con_salud_mental"]
+TERR_COLS = ["DEPARTAMENTO", "PROVINCIA", "DISTRITO"]
+PERFIL_KEYS = ["grupo_edad", "sexo_norm"]
+BIN_COLS = ["con_hipertension", "con_obesidad", "con_salud_mental"]
 SILVER = f"s3://{B}/silver/sis/afiliados_limpio/"
 FACT = f"s3://{B}/gold/fact_riesgo_afiliados/"
 
@@ -45,7 +50,7 @@ if not pendientes:
 print("Cortes a procesar:", pendientes)
 
 nuevo = silver_all.filter(F.col("FECHA_CORTE").cast("string").isin(pendientes))
-for c in ["con_hipertension", "con_obesidad", "con_salud_mental"]:
+for c in BIN_COLS + ["EDAD"]:
     nuevo = nuevo.withColumn(c, F.col(c).cast("double"))
 
 # 2) Inferencia con el modelo y umbrales guardados
@@ -57,24 +62,22 @@ scored = (model.transform(nuevo)
                       F.when(F.col("prob_riesgo") >= um.umbral_alto, "Alto")
                        .when(F.col("prob_riesgo") >= um.umbral_medio, "Medio").otherwise("Bajo")))
 
-# 3) Cruce con catálogo MIMIC (tabla pequeña -> broadcast)
+# 3) Cruce con catálogo MIMIC (tabla pequeña -> broadcast; técnica de optimización 3.6)
 mimic = spark.read.parquet(f"s3://{B}/gold/metricas_perfil_mimic/")
-for c in ["con_hipertension", "con_obesidad", "con_salud_mental"]:
-    mimic = mimic.withColumn(c, F.col(c).cast("double"))
-mimic = (mimic.withColumn("tipo_dm_cod", F.col("tipo_dm_cod").cast("string"))
-              .withColumn("perfil_id", F.xxhash64(*[F.col(k).cast("string") for k in PERFIL_KEYS])))
-scored = scored.withColumn("tipo_dm_cod", F.col("tipo_dm_cod").cast("string"))
-scored = scored.join(F.broadcast(mimic.select(*PERFIL_KEYS, "perfil_id",
-                                              F.col("estancia_media_dias").alias("estancia_media_ref"))),
-                     PERFIL_KEYS, "left")
+scored = (scored.join(F.broadcast(mimic.select(*PERFIL_KEYS, "perfil_id",
+                                                F.col("tasa_reingreso_30d").alias("tasa_reingreso_30d_ref"),
+                                                F.col("estancia_media_dias").alias("estancia_media_ref"))),
+                      PERFIL_KEYS, "left")
+          .withColumn("sin_ref_mimic", F.col("perfil_id").isNull().cast("int")))
 
 # 4) Fact: sobrescribe solo las particiones procesadas (dynamic overwrite)
 fact = (scored
         .withColumn("territorio_id", F.xxhash64(*[F.col(c).cast("string") for c in TERR_COLS]))
         .withColumn("modelo_version", F.lit(MODEL_VERSION))
         .withColumn("fecha_proceso", F.current_timestamp())
-        .select("CODIGO_ANONIMIZADO", "territorio_id", "perfil_id", "con_hipertension", "con_obesidad",
-                "con_salud_mental", "prob_riesgo", "nivel_riesgo", "estancia_media_ref",
+        .select("CODIGO_ANONIMIZADO", "territorio_id", "perfil_id", "grupo_edad", "sexo_norm", "tipo_dm_cod",
+                *BIN_COLS, "hospitalizado", "prob_riesgo", "nivel_riesgo",
+                "tasa_reingreso_30d_ref", "estancia_media_ref", "sin_ref_mimic",
                 "modelo_version", "fecha_proceso", F.col("FECHA_CORTE").cast("date").alias("fecha_corte")))
 fact.write.mode("overwrite").partitionBy("fecha_corte").parquet(FACT)
 

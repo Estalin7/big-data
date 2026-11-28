@@ -14,7 +14,8 @@ ORDER BY tasa_riesgo_alto_pct DESC;
 SELECT f.fecha_corte,
        COUNT(*) AS afiliados,
        ROUND(100.0 * SUM(CASE WHEN f.nivel_riesgo = 'Alto' THEN 1 ELSE 0 END) / COUNT(*), 2) AS tasa_riesgo_alto_pct,
-       ROUND(AVG(f.prob_riesgo), 4) AS prob_media
+       ROUND(AVG(f.prob_riesgo), 4) AS prob_media,
+       ROUND(100.0 * AVG(f.hospitalizado), 2) AS tasa_hosp_observada_pct   -- línea base: 1.52 %
 FROM fact_riesgo_afiliados f
 GROUP BY f.fecha_corte
 ORDER BY f.fecha_corte;
