@@ -1,0 +1,11 @@
+# Datos: MIMIC-IV no puede publicarse (PhysioNet DUA) y el SIS completo pesa demasiado
+data/
+*.csv
+*.csv.gz
+*.zip
+*.parquet
+
+# Configuración local del editor/asistente
+.claude/
+.DS_Store
+.env
