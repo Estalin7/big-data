@@ -41,6 +41,15 @@ resource "aws_s3_bucket_lifecycle_configuration" "lake" {
     id     = "limpiar-athena-results"
     status = "Enabled"
     filter { prefix = "athena-results/" }
-    expiration { days = 30 }
+    expiration { days = 7 }
+  }
+  # El versionado protege la zona Raw, pero Silver/Gold se sobrescriben en cada corrida: sin esta regla,
+  # las versiones antiguas se acumulan y se siguen cobrando.
+  rule {
+    id     = "expirar-versiones-antiguas"
+    status = "Enabled"
+    filter {}
+    noncurrent_version_expiration { noncurrent_days = 3 }
+    abort_incomplete_multipart_upload { days_after_initiation = 1 }
   }
 }

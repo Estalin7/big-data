@@ -1,11 +1,14 @@
 locals {
   scripts = fileset("${path.module}/../../glue", "*.py")
 
+  # Costo mínimo: 2 workers G.1X (el mínimo de Glue). Los jobs que se lanzan a mano una sola vez (MIMIC y
+  # entrenamiento) usan FLEX (~34 % más barato, puede tardar unos minutos en arrancar); Silver y Gold quedan
+  # en STANDARD porque los dispara el pipeline y la demo los muestra en vivo.
   jobs = {
-    "sis-01-ingesta-silver"   = { script = "01_ingesta_sis_silver.py", bookmark = "job-bookmark-enable", workers = 2 }
-    "sis-02-metricas-mimic"   = { script = "02_metricas_mimic.py", bookmark = "job-bookmark-disable", workers = 2 }
-    "sis-03-entrenamiento-rf" = { script = "03_entrenamiento_modelo.py", bookmark = "job-bookmark-disable", workers = 3 }
-    "sis-04-inferencia-gold"  = { script = "04_inferencia_gold.py", bookmark = "job-bookmark-disable", workers = 2 }
+    "sis-01-ingesta-silver"   = { script = "01_ingesta_sis_silver.py", bookmark = "job-bookmark-enable", clase = "STANDARD" }
+    "sis-02-metricas-mimic"   = { script = "02_metricas_mimic.py", bookmark = "job-bookmark-disable", clase = "FLEX" }
+    "sis-03-entrenamiento-rf" = { script = "03_entrenamiento_modelo.py", bookmark = "job-bookmark-disable", clase = "FLEX" }
+    "sis-04-inferencia-gold"  = { script = "04_inferencia_gold.py", bookmark = "job-bookmark-disable", clase = "STANDARD" }
   }
 }
 
@@ -24,8 +27,9 @@ resource "aws_glue_job" "this" {
   role_arn          = aws_iam_role.glue.arn
   glue_version      = "4.0"
   worker_type       = "G.1X"
-  number_of_workers = each.value.workers
-  timeout           = 60
+  number_of_workers = 2
+  execution_class   = each.value.clase
+  timeout           = 20 # minutos: corta cualquier corrida colgada antes de que cueste
 
   command {
     name            = "glueetl"
@@ -37,7 +41,8 @@ resource "aws_glue_job" "this" {
     "--BUCKET"              = aws_s3_bucket.lake.id
     "--job-bookmark-option" = each.value.bookmark
     "--TempDir"             = "s3://${aws_s3_bucket.lake.id}/tmp/"
-    "--enable-metrics"      = "true"
+    # Sin métricas personalizadas de CloudWatch (se cobran por métrica); los logs del job bastan
+    "--enable-metrics"      = "false"
     "--enable-job-insights" = "false"
   }
 
