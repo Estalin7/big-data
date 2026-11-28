@@ -1,6 +1,7 @@
 # Pipeline SIS-Diabetes en AWS — Infraestructura como código + CI/CD
 
 ```
+Usuario ─▶ Frontend (CloudFront + S3) ─▶ API Gateway + Lambda ─▶ URL firmada ─▶ S3 raw/
 CSV nuevo en s3://…/raw/sis/afiliados/
    └─ EventBridge ─▶ Step Functions ─▶ Glue 01 (Raw→Silver, bookmarks) ─▶ Glue 04 (Silver→Gold, solo cortes pendientes)
                                                                                 └─▶ Athena (partition projection) ─▶ QuickSight
@@ -9,11 +10,14 @@ CSV nuevo en s3://…/raw/sis/afiliados/
 ## Estructura
 | Ruta | Qué es |
 |---|---|
+| `web/index.html` | Frontend (HTML/CSS/JS sin build): subida drag & drop con progreso, pipeline en vivo, botones de MIMIC y entrenamiento |
+| `app/lambda/app.py` | API: URLs de subida firmadas (con validación de nombre y tamaño), estado del pipeline, lanzamiento de jobs permitidos |
 | `infra/bootstrap/` | Se aplica **una vez a mano**: bucket de estado de Terraform, OIDC de GitHub y rol de despliegue |
 | `infra/terraform/` | Todo el stack: S3 (cifrado, sin acceso público), IAM, 4 jobs Glue, scripts, base y tablas Gold, workgroup Athena, EventBridge + Step Functions |
 | `glue/` | Código PySpark de los jobs (se sube a S3 en cada deploy) |
 | `athena/kpis_dashboard.sql` | Consultas de los 4 KPIs |
-| `.github/workflows/` | `ci.yml` (lint, fmt, validate, plan en PR) · `deploy.yml` (apply en main) · `run-job.yml` (ejecutar jobs a mano) |
+| `web/dev/mock_server.py` | Servidor local que simula la API y el pipeline para probar el frontend sin AWS (no se despliega) |
+| `../.github/workflows/` (raíz del repo) | `ci.yml` (lint, fmt, validate, plan en PR) · `deploy.yml` (apply en main) · `run-job.yml` (ejecutar jobs a mano) |
 
 ## Puesta en marcha (una sola vez)
 1. Crea el repo en GitHub y sube esta carpeta.
@@ -24,23 +28,47 @@ CSV nuevo en s3://…/raw/sis/afiliados/
    terraform apply -var state_bucket=<nombre-unico-estado> -var github_repo=<owner/repo>
    ```
    Si tu cuenta ya tiene el proveedor OIDC de GitHub, añade `-var create_oidc_provider=false`.
-3. En GitHub → Settings → Secrets and variables → Actions → **Variables**, crea:
-   `AWS_ROLE_ARN` (output `deploy_role_arn`), `AWS_REGION`, `TF_STATE_BUCKET` (output `state_bucket`).
+3. En GitHub → Settings → Secrets and variables → Actions, crea:
+   - **Variables:** `AWS_ROLE_ARN` (output `deploy_role_arn`), `AWS_REGION`, `TF_STATE_BUCKET` (output `state_bucket`), `ALERT_EMAIL` (correo para las alertas de presupuesto) y, opcional, `DASHBOARD_URL` (enlace de QuickSight para el botón del frontend).
+   - **Secret:** `ACCESS_CODE` (mínimo 8 caracteres): el código que se pedirá en el frontend.
 4. Settings → Environments → crea `production` y activa **Required reviewers** (aprobación manual antes del apply).
-5. Haz un PR → corre CI y muestra el `terraform plan`. Al hacer merge a `main`, `deploy.yml` crea toda la infraestructura.
+5. Haz un PR → corre CI y muestra el `terraform plan`. Al hacer merge a `main`, `deploy.yml` crea toda la infraestructura e imprime `site_url`: esa es la dirección del frontend.
 
-## Operación
-- **Cargar MIMIC y entrenar** (manual): sube `patients/admissions/diagnoses_icd .csv.gz` a `raw/mimic/hosp/`, luego Actions → *Ejecutar job de Glue* → `sis-02-metricas-mimic`, después `sis-03-entrenamiento-rf`. Revisa AUC-PR/recall en los logs.
-- **Corte inicial y trimestrales**: sube `sis_afiliados_YYYYMMDD.csv` a `raw/sis/afiliados/`. El pipeline arranca solo (Step Functions), procesa únicamente el archivo nuevo y agrega la partición en Gold. Para la demo en vivo, mira la ejecución en la consola de Step Functions y luego el KPI 2 en QuickSight.
-- **Consultas**: Athena, workgroup `sis-diabetes`, base `sis_diabetes_gold`. No hace falta Crawler ni MSCK REPAIR.
-- **QuickSight** se configura a mano (la suscripción de cuenta no es buena candidata para IaC): origen de datos Athena + dataset por KPI.
+## Operación (todo desde el frontend)
+1. Abre `site_url` e ingresa el código de acceso.
+2. **MIMIC (una vez):** pestaña *Catálogo MIMIC-IV* → arrastra `patients`, `admissions` y `diagnoses_icd` (.csv.gz) → *Subir*. Luego, en el panel ③, *Procesar catálogo MIMIC* y después *Entrenar modelo*. Revisa AUC-PR/recall en los logs de Glue.
+3. **Cortes del SIS:** pestaña *Corte SIS* → elige la fecha de corte y arrastra el CSV. El archivo se guarda como `sis_afiliados_AAAAMMDD.csv` y **el pipeline arranca solo**; el panel ② muestra cada etapa en vivo. Sube otro corte después y aparecerá un nuevo punto en el KPI de evolución sin borrar los anteriores.
+4. **Consultas:** Athena, workgroup `sis-diabetes`, base `sis_diabetes_gold` (sin Crawler ni MSCK REPAIR).
+5. **QuickSight** se configura a mano (origen Athena); pega su URL en `DASHBOARD_URL` para tener el botón en el frontend.
+6. Alternativa sin frontend: Actions → *Ejecutar job de Glue*.
+
+## Seguridad del frontend
+- Sitio privado en S3 detrás de CloudFront (HTTPS) con cabeceras de seguridad; el bucket de datos nunca es público.
+- La API exige el código de acceso (se guarda solo su hash SHA-256 en la Lambda) y tiene límite de peticiones.
+- Las subidas son POST firmados de 15 minutos con tamaño máximo (2 GB) y solo hacia `raw/sis/afiliados/` y `raw/mimic/hosp/`.
+- Es un control de acceso de nivel académico. Para producción: Amazon Cognito (usuarios individuales), WAF y dominio propio.
+
+## Costo mínimo (proyecto de una sola entrega)
+- **MIMIC:** sube solo `patients`, `admissions` y `diagnoses_icd` (~56 MB), no el zip completo de 9.6 GB.
+- **Glue:** 2 workers G.1X (el mínimo), tope de 20 min por corrida, sin métricas personalizadas; MIMIC y entrenamiento en clase FLEX. Una corrida completa cuesta centavos.
+- **S3:** las versiones antiguas expiran a los 3 días; temporales y resultados de Athena, a los 7.
+- **Athena:** límite de 1 GB escaneado por consulta. **Logs de Lambda:** 7 días.
+- **Presupuesto:** con `ALERT_EMAIL` se crea un AWS Budget de USD 10/mes que avisa al 50 % y al 80 %, y cuando el pronóstico del mes pasa del 100 %.
+- **QuickSight es lo más caro** (~USD 24/mes por autor). Actívalo con la prueba gratuita solo la semana de la presentación y cancélalo después.
+- **Al terminar la entrega, destruye todo** (siguiente sección): sin recursos encendidos, el costo baja a cero.
 
 ## Limpieza de costos
 Actions no destruye nada por sí solo. Para borrar todo: `cd infra/terraform && terraform init <backend-config> && terraform destroy`, luego `infra/bootstrap` y cancela QuickSight.
 
+## Contrato de datos (verificado con el corte real `Afiliados activos con DM 202303.csv`)
+- CSV separado por comas, 24 columnas, sin comillas. Valores `SI`/`NO`, `SEXO` = `FEMENINO`/`MASCULINO`.
+- **Periodo del corte = `FECHA_AFILIADOS_SIS`** (p. ej. 20230331). `FECHA_CORTE` del archivo es la fecha en que se generó el conjunto (20251016 en todas las filas) y se conserva como `FECHA_GENERACION`. Si se particionara por ella, dos cortes trimestrales se sobrescribirían.
+- Etiqueta del modelo: `hospitalizado = CANT_ATENCIONES_HOSP > 0` (8 185 de 539 286 = 1.52 %, la línea base del informe). Las columnas de atención del mismo trimestre no son predictores.
+- Perfil SIS–MIMIC: `grupo_edad` (`<18`, `18-44`, `45-64`, `65+`) + `sexo_norm` (`M`/`F`). Solo perfiles MIMIC con ≥30 pacientes; el resto queda `sin_ref_mimic = 1` (los menores de 18).
+
 ## Supuestos a verificar
-- Columnas del SIS y etiqueta `ETIQUETA_RIESGO` (job 03); territorio `DEPARTAMENTO/PROVINCIA/DISTRITO` (job 04 y `catalog.tf`).
-- `grupo_edad` de MIMIC (job 02) debe coincidir con el del SIS.
+- La región de la API/Lambda es la misma del bucket (variable `region`).
 - Un CSV por corte: la partición Silver se sobrescribe por corte.
+- Las condiciones de uso de PhysioNet (DUA 1.5.0) permiten alojar MIMIC-IV en el bucket del equipo.
 - El rol de despliegue usa `AdministratorAccess` por simplicidad académica; en producción reemplazar por política de mínimo privilegio.
 - El KPI financiero usa efectividad supuesta de 0.30; justificarla en el informe.
