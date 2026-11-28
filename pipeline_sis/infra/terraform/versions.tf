@@ -1,7 +1,8 @@
 terraform {
   required_version = ">= 1.10"
   required_providers {
-    aws = { source = "hashicorp/aws", version = "~> 5.80" }
+    aws     = { source = "hashicorp/aws", version = "~> 5.80" }
+    archive = { source = "hashicorp/archive", version = "~> 2.4" }
   }
   # Configuración parcial: bucket/key/region se pasan con -backend-config (ver workflows)
   backend "s3" {}
