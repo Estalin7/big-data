@@ -109,31 +109,47 @@ resource "aws_cloudwatch_event_target" "sfn" {
   role_arn = aws_iam_role.events.arn
 }
 
-# Cualquier archivo en raw/explorar/  ->  EventBridge  ->  Step Functions  ->  Glue 05 (evaluación de utilidad)
+# Cualquier archivo en raw/explorar/  ->  EventBridge  ->  Step Functions:
+#   TransformarSilver (Glue 05, etapa silver: leer, transformar y limpiar)  ->  EvaluarAporteGold (Glue 05, etapa gold)
+locals {
+  reintento_glue = [{
+    ErrorEquals     = ["Glue.ConcurrentRunsExceededException"]
+    IntervalSeconds = 60
+    MaxAttempts     = 10
+    BackoffRate     = 1.5
+  }]
+}
+
 resource "aws_sfn_state_machine" "evaluar" {
   name     = "sis-evaluar-dataset"
   role_arn = aws_iam_role.sfn.arn
 
   definition = jsonencode({
-    Comment = "Perfil, vinculación con el SIS y ganancia predictiva de un dataset externo"
-    StartAt = "EvaluarDataset"
+    Comment = "Dato nuevo: Bronze -> Silver (transformación y limpieza) -> Gold (aporte a la predicción)"
+    StartAt = "TransformarSilver"
     States = {
-      EvaluarDataset = {
+      TransformarSilver = {
         Type     = "Task"
         Resource = "arn:aws:states:::glue:startJobRun.sync"
         Parameters = {
           JobName = aws_glue_job.this["sis-05-evaluar-dataset"].name
           # La API sanea el nombre ([a-z0-9._-]), así la llave del evento S3 llega sin codificar
-          Arguments = { "--KEY.$" = "$.detail.object.key" }
+          Arguments = { "--KEY.$" = "$.detail.object.key", "--ETAPA" = "silver" }
         }
         ResultPath = null
-        Retry = [{
-          ErrorEquals     = ["Glue.ConcurrentRunsExceededException"]
-          IntervalSeconds = 60
-          MaxAttempts     = 10
-          BackoffRate     = 1.5
-        }]
-        End = true
+        Retry      = local.reintento_glue
+        Next       = "EvaluarAporteGold"
+      }
+      EvaluarAporteGold = {
+        Type     = "Task"
+        Resource = "arn:aws:states:::glue:startJobRun.sync"
+        Parameters = {
+          JobName   = aws_glue_job.this["sis-05-evaluar-dataset"].name
+          Arguments = { "--KEY.$" = "$.detail.object.key", "--ETAPA" = "gold" }
+        }
+        ResultPath = null
+        Retry      = local.reintento_glue
+        End        = true
       }
     }
   })

@@ -24,7 +24,8 @@ glue = boto3.client("glue", region_name=REGION)
 
 MIMIC_FILES = {"patients.csv.gz", "admissions.csv.gz", "diagnoses_icd.csv.gz"}
 JOBS = {"mimic": "sis-02-metricas-mimic", "train": "sis-03-entrenamiento-rf"}
-STEPS = ["IngestaSilver", "InferenciaGold"]
+# Estados de cada flujo de Step Functions, en orden (etapa Silver, etapa Gold)
+STEPS = {"sis": ["IngestaSilver", "InferenciaGold"], "explorar": ["TransformarSilver", "EvaluarAporteGold"]}
 # estructurados · semiestructurados · no estructurados (el job 05 elige la transformación por extensión)
 LIBRE_EXT = (".csv", ".csv.gz", ".tsv", ".xlsx", ".parquet",
              ".json", ".json.gz", ".jsonl", ".jsonl.gz", ".xml",
@@ -79,13 +80,13 @@ def _iso(d):
     return d.isoformat() if d else None
 
 
-def _steps_for(execution):
+def _steps_for(execution, names):
     events = sfn.get_execution_history(executionArn=execution["executionArn"], maxResults=100)["events"]
     entered = {e["stateEnteredEventDetails"]["name"] for e in events if e["type"] == "TaskStateEntered"}
     exited = {e["stateExitedEventDetails"]["name"] for e in events if e["type"] == "TaskStateExited"}
     failed = execution["status"] in ("FAILED", "TIMED_OUT", "ABORTED")
     out = []
-    for s in STEPS:
+    for s in names:
         if s in exited:
             st = "done"
         elif s in entered:
@@ -109,10 +110,23 @@ def status():
         runs = glue.get_job_runs(JobName=name, MaxResults=1).get("JobRuns", [])
         jobs[k] = ({"state": runs[0]["JobRunState"], "started": _iso(runs[0].get("StartedOn")),
                     "error": runs[0].get("ErrorMessage")} if runs else {"state": "NUNCA_EJECUTADO"})
+    # El panel Pipeline muestra el flujo más reciente: un corte del SIS o un dataset de Explorar
+    candidatos = [("sis", execs[0])] if execs else []
+    if EVAL_MACHINE:
+        ev = sfn.list_executions(stateMachineArn=EVAL_MACHINE, maxResults=1)["executions"]
+        candidatos += [("explorar", ev[0])] if ev else []
+    flujo = None
+    if candidatos:
+        tipo, e = max(candidatos, key=lambda c: c[1]["startDate"])
+        flujo = {"tipo": tipo, "status": e["status"], "start": _iso(e["startDate"]), "stop": _iso(e.get("stopDate")),
+                 "steps": _steps_for(e, STEPS[tipo])}
+        if tipo == "explorar":
+            entrada = json.loads(sfn.describe_execution(executionArn=e["executionArn"]).get("input") or "{}")
+            flujo["archivo"] = entrada.get("detail", {}).get("object", {}).get("key", "").split("/")[-1]
     return {
         "executions": [{"name": e["name"], "status": e["status"], "start": _iso(e["startDate"]),
                         "stop": _iso(e.get("stopDate"))} for e in execs],
-        "steps": _steps_for(execs[0]) if execs else [],
+        "flujo": flujo,
         "cuts": _keys("raw/sis/afiliados/"),
         "mimic": _keys("raw/mimic/hosp/"),
         "jobs": jobs,

@@ -36,8 +36,9 @@ data "aws_iam_policy_document" "lambda_perms" {
     resources = [aws_sfn_state_machine.incremental.arn, aws_sfn_state_machine.evaluar.arn]
   }
   statement {
-    actions   = ["states:GetExecutionHistory", "states:DescribeExecution"]
-    resources = ["${replace(aws_sfn_state_machine.incremental.arn, ":stateMachine:", ":execution:")}:*"]
+    actions = ["states:GetExecutionHistory", "states:DescribeExecution"]
+    resources = [for m in [aws_sfn_state_machine.incremental, aws_sfn_state_machine.evaluar] :
+    "${replace(m.arn, ":stateMachine:", ":execution:")}:*"]
   }
   statement {
     actions = ["glue:StartJobRun", "glue:GetJobRuns"]

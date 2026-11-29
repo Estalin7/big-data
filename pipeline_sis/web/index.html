@@ -653,15 +653,21 @@ function renderJourney(d) {
     <div class="v">${st === "done" ? I.check : st === "running" ? I.spin : ""}${esc(s)}</div></div>`).join(""));
 }
 
+/* El panel muestra el flujo más reciente: un corte del SIS o un dataset nuevo de Explorar */
+const FLUJO = {
+  sis: {titulo: "Pipeline · corte SIS", tech: ["s3 · raw/sis", "glue · bookmarks", "mllib · parquet", "athena · 4 kpis"]},
+  explorar: {titulo: "Pipeline · dataset nuevo", tech: ["s3 · raw/explorar", "glue · transformar y limpiar", "glue · aporte auc-pr", "athena · eval_datasets"]},
+};
 function renderPipeline(d) {
-  const ex = d.executions[0];
-  const byName = Object.fromEntries(d.steps.map((s) => [s.name, s.status]));
+  const ex = d.flujo, f = FLUJO[ex ? ex.tipo : "sis"], st = ex ? ex.steps.map((s) => s.status) : [];
   const nodes = [
-    ["Bronze", "s3 · raw/", ex ? "done" : "pending"],
-    ["Silver", "glue · bookmarks", byName.IngestaSilver || "pending"],
-    ["Gold", "mllib · parquet", byName.InferenciaGold || "pending"],
-    ["QuickSight", "athena · 4 kpis", ex && ex.status === "SUCCEEDED" ? "done" : "pending"],
+    ["Bronze", f.tech[0], ex ? "done" : "pending"],
+    ["Silver", f.tech[1], st[0] || "pending"],
+    ["Gold", f.tech[2], st[1] || "pending"],
+    ["QuickSight", f.tech[3], ex && ex.status === "SUCCEEDED" ? "done" : "pending"],
   ];
+  $("#pipeH").textContent = f.titulo;
+  $("#pipeH").title = ex && ex.archivo ? ex.archivo : "";
   const stTxt = (st) => st === "done" ? "ok" : st === "failed" ? "error" : st === "running" ? `<span data-live="${esc(ex.start)}"></span>` : "—";
   setHTML($("#steps"), nodes.map(([nm, tech, st]) => `<li class="node ${st}">
     <div class="rail"><span class="dot"></span><span class="line"><i></i></span></div>
@@ -671,7 +677,9 @@ function renderPipeline(d) {
 
   const raw = d.cuts.concat(d.mimic).reduce((a, o) => a + (o.size || 0), 0);
   const durHTML = !ex ? "—" : ex.status === "RUNNING" ? `<span data-live="${esc(ex.start)}"></span>` : clock(secs(ex.start, ex.stop));
-  const stats = [["Cortes", d.cuts.length], ["Volumen raw", raw ? fmtSize(raw) : "—"], ["Ejecuciones", d.executions.length], ["Último inicio", ex ? fmtTime(ex.start) : "—"], ["Duración", durHTML]];
+  const stats = [["Cortes", d.cuts.length], ["Volumen raw", raw ? fmtSize(raw) : "—"],
+    ex && ex.tipo === "explorar" ? ["Dataset", `<span title="${esc(ex.archivo)}">${esc((ex.archivo || "").replace(/^\d{8}T\d{6}_/, ""))}</span>`] : ["Ejecuciones", d.executions.length],
+    ["Último inicio", ex ? fmtTime(ex.start) : "—"], ["Duración", durHTML]];
   setHTML($("#stats"), stats.map(([k, v]) => `<div><dt class="lbl">${k}</dt><dd>${v}</dd></div>`).join(""));
 
   liveTick();
@@ -717,7 +725,8 @@ function evCard(r, isNew) {
   const cls = "ev" + (isNew ? " new" : "");
   if (r.estado === "procesando")
     return `<article class="${cls}">${head(`<span class="tag run">evaluando · <span data-live="${esc(r.inicio)}"></span></span>`)}
-      <p class="note" style="margin-top:6px">Perfilando columnas, cruzando con el SIS y comparando el modelo con y sin el dataset.</p></article>`;
+      <p class="note" style="margin-top:6px">${r.etapa === "gold" ? "Etapa Gold: cruzando con el SIS y comparando el modelo con y sin el dataset."
+        : "Etapa Silver: leyendo, transformando y limpiando el archivo."}</p></article>`;
   if (r.estado === "error")
     return `<article class="${cls}">${head('<span class="tag bad">error</span>')}<p class="note err" style="margin-top:6px">${esc(r.error || "La evaluación falló.")}</p></article>`;
   const p = r.puntajes || {}, v = (r.vinculo || {}).elegido, s = r.senal || {};
@@ -756,7 +765,7 @@ function renderEvals(e) {
 const evalActive = () => !!lastEval && ((lastEval.en_curso || []).length > 0 || (lastEval.informes || []).some((r) => r.estado === "procesando"));
 
 function schedule(d) {
-  const active = d.executions.some((e) => e.status === "RUNNING") || Object.values(d.jobs).some((j) => ACTIVE.includes(j.state)) || evalActive();
+  const active = d.executions.some((e) => e.status === "RUNNING") || (d.flujo && d.flujo.status === "RUNNING") || Object.values(d.jobs).some((j) => ACTIVE.includes(j.state)) || evalActive();
   const c = $("#conn"); c.classList.remove("warn"); c.classList.toggle("on", active);
   $("#connTxt").textContent = active ? "en vivo" : "conectado";
   clearTimeout(timer); timer = setTimeout(refresh, active ? 4000 : 15000);

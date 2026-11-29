@@ -32,6 +32,8 @@ from pyspark.ml.evaluation import BinaryClassificationEvaluator
 
 args = getResolvedOptions(sys.argv, ["JOB_NAME", "BUCKET", "KEY"])
 B, KEY = args["BUCKET"], args["KEY"]
+# Step Functions lo ejecuta en dos etapas visibles: "silver" (transformar y limpiar) y "gold" (evaluar el aporte).
+ETAPA = getResolvedOptions(sys.argv, ["ETAPA"])["ETAPA"] if "--ETAPA" in sys.argv else "completo"
 glueContext = GlueContext(SparkContext())
 spark = glueContext.spark_session
 job = Job(glueContext)
@@ -391,7 +393,20 @@ def auc(df, col, label="label"):
     return max(v, 1 - v)                       # una variable inversa también informa
 
 
+class FinEtapa(Exception):
+    """Termina la etapa Silver sin marcar error; la etapa Gold continúa desde silver/explorar/."""
+
+
+SILVER_KEY = f"silver/explorar/{RID}/"
 rep = {"id": RID, "archivo": ARCHIVO, "key": KEY, "estado": "procesando", "inicio": ahora()}
+if ETAPA == "gold":                  # retoma el informe que dejó la etapa Silver
+    try:
+        rep = json.loads(s3.get_object(Bucket=B, Key=REPORT_KEY)["Body"].read())
+    except s3.exceptions.NoSuchKey:
+        pass
+    rep.update({"estado": "procesando", "etapa": "gold"})
+else:
+    rep["etapa"] = "silver"
 guardar(rep)
 
 try:
@@ -416,28 +431,38 @@ try:
 
     territorios = [tuple(r) for r in base.select("k_dep", "k_prov", "k_dist").dropna().distinct().collect()]
 
-    # ---------- 2. Bronze -> Silver: lectura, transformación y perfil ----------
-    raw, formato, tipo_dato, info_texto = ingestar(territorios)
-    rep.update({"formato": formato, "tipo_dato": tipo_dato})
-    if info_texto:
-        rep["texto"] = info_texto
-    nombres, vistos = [], {}
-    for c in raw.columns:
-        n = norm_nombre(c)
-        vistos[n] = vistos.get(n, 0) + 1
-        nombres.append(n if vistos[n] == 1 else f"{n}_{vistos[n]}")
-    df = raw.toDF(*nombres)
-    rep["columnas_total"] = len(df.columns)
-    if len(df.columns) > MAX_COLS:
-        df = df.select(*df.columns[:MAX_COLS])
-    for c, t in df.dtypes:
-        if t == "string":
-            df = df.withColumn(c, F.when(F.trim(F.col(c)) == "", None).otherwise(F.trim(F.col(c))))
-    df.write.mode("overwrite").parquet(f"s3://{B}/silver/explorar/{RID}/")     # capa Silver del dato nuevo
-    df = spark.read.parquet(f"s3://{B}/silver/explorar/{RID}/").cache()
+    # ---------- 2. Etapa Silver: Bronze -> tabla transformada y limpia ----------
+    if ETAPA != "gold":
+        raw, formato, tipo_dato, info_texto = ingestar(territorios)
+        rep.update({"formato": formato, "tipo_dato": tipo_dato})
+        if info_texto:
+            rep["texto"] = info_texto
+        nombres, vistos = [], {}
+        for c in raw.columns:                                   # nombres normalizados y sin duplicados
+            n = norm_nombre(c)
+            vistos[n] = vistos.get(n, 0) + 1
+            nombres.append(n if vistos[n] == 1 else f"{n}_{vistos[n]}")
+        df = raw.toDF(*nombres)
+        rep["columnas_total"] = len(df.columns)
+        if len(df.columns) > MAX_COLS:
+            df = df.select(*df.columns[:MAX_COLS])
+        for c, t in df.dtypes:                                  # espacios fuera y vacíos -> nulos
+            if t == "string":
+                df = df.withColumn(c, F.when(F.trim(F.col(c)) == "", None).otherwise(F.trim(F.col(c))))
+        df = df.dropDuplicates()                                # filas repetidas fuera
+        df.write.mode("overwrite").parquet(f"s3://{B}/{SILVER_KEY}")
+        rep["capas"] = {"bronze": KEY, "silver": SILVER_KEY, "gold": f"gold/eval_datasets/{RID}.parquet"}
+        rep["silver_fin"] = ahora()
+        if ETAPA == "silver":
+            guardar(rep)
+            raise FinEtapa()
+    else:
+        formato, tipo_dato, info_texto = rep.get("formato") or {}, rep.get("tipo_dato"), rep.get("texto")
+
+    # ---------- 3. Etapa Gold: perfil, vinculación, señal y veredicto sobre la tabla Silver ----------
+    df = spark.read.parquet(f"s3://{B}/{SILVER_KEY}").cache()
     n_filas = df.count()
     rep["filas"] = n_filas
-    rep["capas"] = {"bronze": KEY, "silver": f"silver/explorar/{RID}/", "gold": f"gold/eval_datasets/{RID}.parquet"}
     if n_filas == 0:
         raise ValueError("El archivo no tiene filas de datos.")
 
@@ -479,7 +504,7 @@ try:
     rep["calidad"] = {"completitud_pct": round(completitud, 1),
                       "duplicados": n_filas - df.dropDuplicates().count()}
 
-    # ---------- 3. Vinculación: llaves candidatas por nombre de columna ----------
+    # ---------- 4. Vinculación: llaves candidatas por nombre de columna ----------
     def primera(*pistas):
         return next((c for c in df.columns for p in pistas if p in c), None)
 
@@ -527,7 +552,7 @@ try:
         elegido = (intentos[mejor], en, F.col(eb) if isinstance(eb, str) else eb)
     rep["vinculo"] = {"elegido": elegido[0] if elegido else None, "intentos": intentos}
 
-    # ---------- 4. Señal predictiva ----------
+    # ---------- 5. Señal predictiva ----------
     senal = {"evaluada": False}
     llave_cols = set(sum([c[1] for c in candidatos], []))
     excluidas = [c for c in numericas + categoricas if c in FUGA]
@@ -608,7 +633,7 @@ try:
     senal["excluidas_por_fuga"] = excluidas
     rep["senal"] = senal
 
-    # ---------- 5. Puntaje y veredicto ----------
+    # ---------- 6. Puntaje y veredicto ----------
     cob = (elegido[0]["cobertura_afiliados_pct"] / 100) if elegido else 0.0
     p_vin = round(30 * min(1.0, cob / 0.8), 1)
     p_rel = round(15 * min(1.0, rel_pct / 0.5), 1)
@@ -678,6 +703,8 @@ try:
     escribir_gold(rep)                                                            # capa Gold -> dashboard
     guardar(rep)
     print(json.dumps({k: rep[k] for k in ("archivo", "puntaje", "veredicto", "razones")}, ensure_ascii=False, indent=2))
+except FinEtapa:
+    print(f"Etapa Silver lista: s3://{B}/{SILVER_KEY}")
 except Exception as exc:
     rep.update({"estado": "error", "fin": ahora(), "error": str(exc)[:500]})
     guardar(rep)
