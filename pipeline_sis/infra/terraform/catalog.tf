@@ -65,6 +65,50 @@ locals {
     }
   }
 
+  # Resultado de la evaluación de datos nuevos (job 05): una fila por archivo y una por variable evaluada.
+  # Un archivo Parquet por evaluación (<id>.parquet), así reevaluar el mismo archivo no duplica filas.
+  tablas_eval = {
+    eval_datasets = {
+      partitioned = false
+      columns = [
+        { name = "id", type = "string" },
+        { name = "archivo", type = "string" },
+        { name = "tipo_dato", type = "string" },
+        { name = "formato", type = "string" },
+        { name = "filas", type = "bigint" },
+        { name = "columnas", type = "bigint" },
+        { name = "nivel_vinculo", type = "string" },
+        { name = "cobertura_pct", type = "double" },
+        { name = "relevancia_pct", type = "double" },
+        { name = "completitud_pct", type = "double" },
+        { name = "auc_pr_base", type = "double" },
+        { name = "auc_pr_con_dataset", type = "double" },
+        { name = "ganancia_auc_pr_pct", type = "double" },
+        { name = "importancia_nuevas_pct", type = "double" },
+        { name = "p_vinculacion", type = "double" },
+        { name = "p_relevancia", type = "double" },
+        { name = "p_calidad", type = "double" },
+        { name = "p_senal", type = "double" },
+        { name = "puntaje", type = "bigint" },
+        { name = "veredicto", type = "string" },
+        { name = "aporta", type = "bigint" },
+        { name = "corte_sis", type = "string" },
+        { name = "fecha_evaluacion", type = "string" },
+      ]
+    }
+    eval_variables = {
+      partitioned = false
+      columns = [
+        { name = "id", type = "string" },
+        { name = "archivo", type = "string" },
+        { name = "tipo_dato", type = "string" },
+        { name = "variable", type = "string" },
+        { name = "auc", type = "double" },
+        { name = "fuga", type = "bigint" },
+      ]
+    }
+  }
+
   projection = {
     "projection.enabled"                   = "true"
     "projection.fecha_corte.type"          = "date"
@@ -76,7 +120,7 @@ locals {
 }
 
 resource "aws_glue_catalog_table" "gold" {
-  for_each      = local.tables
+  for_each      = merge(local.tables, local.tablas_eval)
   name          = each.key
   database_name = aws_glue_catalog_database.gold.name
   table_type    = "EXTERNAL_TABLE"

@@ -1,21 +1,30 @@
-"""Evaluación de utilidad de un dataset externo. Se dispara solo al subir cualquier archivo a raw/explorar/.
+"""Evaluación de datos nuevos. Se dispara solo al subir cualquier archivo a raw/explorar/ (pestaña Explorar).
 
-Pregunta que responde: ¿este dataset ayuda a predecir la hospitalización de los afiliados con DM del SIS?
+Pregunta que responde: ¿estos datos ayudan a predecir la hospitalización de los afiliados con DM del SIS?
+Acepta los tres tipos de datos y los lleva por las mismas capas del lago:
+  Bronze  raw/explorar/<archivo>                      tal como se subió
+  Silver  silver/explorar/<id>/                       tabla normalizada (Parquet)
+  Gold    gold/eval_datasets/ y gold/eval_variables/  resultado para Athena / QuickSight
+Transformación según el tipo:
+  estructurado      CSV/TSV/TXT delimitado (separador y codificación detectados), Excel .xlsx, Parquet
+  semiestructurado  JSON/JSONL (objetos y listas anidados se aplanan), XML (se detecta el elemento repetido)
+  no estructurado   PDF, Word .docx, TXT/MD, HTML, imágenes PNG/JPG (OCR con Amazon Textract): se extrae el
+                    texto y se convierte en una tabla por territorio mencionado con conteos de términos clínicos
+Evaluación (igual para todos):
   1) Perfil: filas, columnas, tipos, nulos y cardinalidad.
-  2) Relevancia temática: columnas con términos del dominio (clínicos, territoriales, demográficos).
+  2) Relevancia temática: columnas (o párrafos, en texto) con términos del dominio.
   3) Vinculación con el SIS (último corte de Silver), de la llave más fina a la más gruesa:
      CODIGO_ANONIMIZADO > UBIGEO > distrito > provincia > departamento > edad + sexo.
   4) Señal predictiva: AUC univariado de cada variable nueva y ganancia de AUC-PR de un Random Forest
-     base (mismas variables que el job 03) frente a base + variables del dataset, con la misma partición y semilla.
-  5) Puntaje 0-100, veredicto y recomendaciones -> s3://BUCKET/reports/evaluaciones/<id>.json (lo lee el frontend).
-Formatos: CSV (separador y codificación detectados, también .csv.gz), Parquet y JSON."""
-import sys, json, re, zlib, unicodedata, datetime
+     base (mismas variables que el job 03) frente a base + variables nuevas, con la misma partición y semilla.
+  5) Puntaje 0-100, veredicto y recomendaciones -> reports/evaluaciones/<id>.json (frontend) y Gold (dashboard)."""
+import sys, json, re, io, zlib, gzip, html, shutil, zipfile, unicodedata, datetime, collections
 import boto3
 from awsglue.utils import getResolvedOptions
 from pyspark.context import SparkContext
 from awsglue.context import GlueContext
 from awsglue.job import Job
-from pyspark.sql import functions as F
+from pyspark.sql import functions as F, types as T
 from pyspark.ml import Pipeline
 from pyspark.ml.feature import StringIndexer, OneHotEncoder, VectorAssembler
 from pyspark.ml.classification import RandomForestClassifier
@@ -30,8 +39,16 @@ job.init(args["JOB_NAME"], args)
 s3 = boto3.client("s3")
 
 ARCHIVO = KEY.split("/")[-1]
-RID = re.sub(r"\.(csv|txt|tsv|json|jsonl|parquet)(\.gz)?$", "", ARCHIVO.lower())
+_m = re.search(r"\.([a-z0-9]+)(\.gz)?$", ARCHIVO.lower())
+EXT, GZ = (_m.group(1), bool(_m.group(2))) if _m else ("", False)
+RID = re.sub(r"\.[a-z0-9]+(\.gz)?$", "", ARCHIVO.lower())
 REPORT_KEY = f"reports/evaluaciones/{RID}.json"
+TIPO_EXT = {"csv": "estructurado", "tsv": "estructurado", "xlsx": "estructurado", "parquet": "estructurado",
+            "json": "semiestructurado", "jsonl": "semiestructurado", "xml": "semiestructurado",
+            "pdf": "no estructurado", "docx": "no estructurado", "md": "no estructurado", "html": "no estructurado",
+            "htm": "no estructurado", "png": "no estructurado", "jpg": "no estructurado", "jpeg": "no estructurado",
+            "txt": "no estructurado"}   # un .txt delimitado se reclasifica como estructurado al leerlo
+MAX_DRIVER_MB = 300                     # XML, Excel y documentos se leen en el driver
 MAX_COLS, MAX_NUM_FEATS, MAX_CAT_FEATS, MUESTRA = 150, 30, 10, 150_000
 
 # Variables del modelo actual (job 03) y columnas que describen la atención del MISMO trimestre (fuga)
@@ -87,26 +104,286 @@ def grupo_edad(c):
     return (F.when(e < 18, "<18").when(e < 45, "18-44").when(e < 65, "45-64").when(e.isNotNull(), "65+"))
 
 
-def leer_dataset():
-    """Lee el archivo subido. En CSV detecta separador y codificación con los primeros 64 KB."""
-    ruta, nombre = f"s3://{B}/{KEY}", ARCHIVO.lower()
-    if nombre.endswith(".parquet"):
-        return spark.read.parquet(ruta), {"formato": "parquet"}
-    if re.search(r"\.jsonl?(\.gz)?$", nombre):
-        return spark.read.json(ruta), {"formato": "json"}
-    head = s3.get_object(Bucket=B, Key=KEY, Range="bytes=0-65535")["Body"].read()
-    if nombre.endswith(".gz"):
-        head = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(head)
-    head = head[: head.rfind(b"\n")] if b"\n" in head else head
+def decodificar(b):
     try:
-        texto, enc = head.decode("utf-8"), "UTF-8"
+        return b.decode("utf-8"), "UTF-8"
     except UnicodeDecodeError:
-        texto, enc = head.decode("latin-1"), "ISO-8859-1"
-    primera = texto.lstrip("﻿").split("\n", 1)[0]
-    sep = max([",", ";", "\t", "|"], key=primera.count)
-    df = (spark.read.option("header", True).option("sep", sep).option("encoding", enc)
-          .option("mode", "PERMISSIVE").csv(ruta))
-    return df, {"formato": "csv", "separador": {"\t": "tab"}.get(sep, sep), "codificacion": enc}
+        return b.decode("latin-1"), "ISO-8859-1"
+
+
+def detectar_separador(texto):
+    """Devuelve el separador si las primeras líneas tienen el mismo número (> 0) de ese carácter; si no, None."""
+    lineas = [x for x in texto.lstrip("﻿").splitlines() if x.strip()][:20]
+    for sep in sorted([",", ";", "\t", "|"], key=lambda c: -(lineas[0].count(c) if lineas else 0)):
+        cuentas = {x.count(sep) for x in lineas}
+        if lineas and len(cuentas) == 1 and cuentas.pop() > 0 and len(lineas) > 1:
+            return sep
+    return None
+
+
+def descargar():
+    """Copia el archivo al disco del driver (para formatos que no lee Spark directamente)."""
+    tam = s3.head_object(Bucket=B, Key=KEY)["ContentLength"]
+    if tam > MAX_DRIVER_MB * 1024 ** 2:
+        raise ValueError(f"El archivo pesa {tam / 1024 ** 2:.0f} MB; para .{EXT} el máximo es {MAX_DRIVER_MB} MB. "
+                         "Conviértelo a CSV o Parquet.")
+    ruta = f"/tmp/{ARCHIVO}"
+    s3.download_file(B, KEY, ruta)
+    if GZ:
+        with gzip.open(ruta, "rb") as src, open(ruta[:-3], "wb") as dst:
+            shutil.copyfileobj(src, dst)
+        ruta = ruta[:-3]
+    return ruta
+
+
+def filas_a_df(filas, columnas):
+    esquema = T.StructType([T.StructField(c, T.StringType()) for c in columnas])
+    datos = [tuple(None if r.get(c) in (None, "") else str(r.get(c)) for c in columnas) for r in filas]
+    return spark.createDataFrame(datos, esquema)
+
+
+def aplanar(df, max_explode=1):
+    """JSON anidado -> tabla: structs a columnas padre_hijo; una lista de objetos se expande en filas;
+    listas de valores simples se unen con comas y el resto se resume con su tamaño."""
+    expandidas = 0
+    while True:
+        for f in df.schema.fields:
+            dt, q = f.dataType, f"`{f.name}`"
+            if isinstance(dt, T.StructType):
+                df = df.select(*[F.col(f"`{c}`") for c in df.columns if c != f.name],
+                               *[F.col(f"{q}.`{h.name}`").alias(f"{f.name}_{h.name}") for h in dt.fields])
+                break
+            if isinstance(dt, T.ArrayType):
+                if isinstance(dt.elementType, T.StructType) and expandidas < max_explode:
+                    df, expandidas = df.withColumn(f.name, F.explode_outer(F.col(q))), expandidas + 1
+                elif isinstance(dt.elementType, (T.StructType, T.ArrayType, T.MapType)):
+                    df = df.withColumn(f"{f.name}_n", F.size(F.col(q))).drop(f.name)
+                else:
+                    df = df.withColumn(f.name, F.concat_ws(",", F.col(q).cast("array<string>")))
+                break
+            if isinstance(dt, T.MapType):
+                df = df.withColumn(f.name, F.to_json(F.col(q)))
+                break
+        else:
+            return df
+
+
+def leer_xml(ruta):
+    """Detecta el elemento que se repite (el 'registro') y aplana sus atributos e hijos en columnas."""
+    import xml.etree.ElementTree as ET
+    sin_ns = lambda t: t.split("}")[-1]
+    cuenta, prof, nivel = collections.Counter(), {}, 0
+    for ev, el in ET.iterparse(ruta, events=("start", "end")):
+        if ev == "start":
+            nivel += 1
+            prof.setdefault(sin_ns(el.tag), nivel)
+            continue
+        nivel -= 1
+        if len(el):
+            cuenta[sin_ns(el.tag)] += 1
+        el.clear()
+    if not cuenta:
+        raise ValueError("El XML no tiene elementos con hijos que puedan formar registros.")
+    # El registro es el elemento con hijos que más se repite; a igual cantidad, el más externo
+    registro = max(cuenta, key=lambda t: (cuenta[t], -prof[t]))
+    filas, columnas = [], {}
+
+    def recorrer(e, pref, d):
+        for k, v in e.attrib.items():
+            d[norm_nombre(pref + sin_ns(k))] = v
+        hijos = list(e)
+        if not hijos and (e.text or "").strip():
+            d[norm_nombre(pref.rstrip("_") or sin_ns(e.tag))] = e.text.strip()
+        for h in hijos:
+            recorrer(h, pref + sin_ns(h.tag) + "_", d)
+
+    for _, el in ET.iterparse(ruta, events=("end",)):
+        if sin_ns(el.tag) == registro:
+            d = {}
+            recorrer(el, "", d)
+            filas.append(d)
+            for k in d:
+                columnas.setdefault(k, None)
+            el.clear()
+    return filas_a_df(filas, list(columnas)[:MAX_COLS]), {"formato": "xml", "registro": registro}
+
+
+def leer_excel(ruta):
+    import pandas as pd
+    pdf = pd.read_excel(ruta, sheet_name=0, dtype=str, engine="openpyxl")
+    cols = [str(c) for c in pdf.columns]
+    pdf.columns = cols
+    filas = pdf.astype(object).where(pdf.notnull(), None).to_dict("records")
+    return filas_a_df(filas, cols), {"formato": "xlsx", "hoja": "primera"}
+
+
+def extraer_texto(ruta):
+    """Texto de un documento o imagen."""
+    if EXT in ("png", "jpg", "jpeg"):
+        if s3.head_object(Bucket=B, Key=KEY)["ContentLength"] > 10 * 1024 ** 2:
+            raise ValueError("Para OCR la imagen debe pesar menos de 10 MB.")
+        r = boto3.client("textract").detect_document_text(Document={"S3Object": {"Bucket": B, "Name": KEY}})
+        return "\n".join(b["Text"] for b in r["Blocks"] if b["BlockType"] == "LINE"), "OCR (Amazon Textract)"
+    if EXT == "pdf":
+        from pypdf import PdfReader
+        lector = PdfReader(ruta)
+        texto = "\n\n".join((p.extract_text() or "") for p in lector.pages[:300])
+        if not texto.strip():
+            raise ValueError("El PDF no tiene texto extraíble (parece escaneado). Súbelo como imagen PNG/JPG.")
+        return texto, f"pypdf ({len(lector.pages)} páginas)"
+    if EXT == "docx":
+        xml = zipfile.ZipFile(ruta).read("word/document.xml").decode("utf-8", "ignore")
+        parrafos = ["".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p)) for p in re.findall(r"<w:p[ >].*?</w:p>", xml, re.S)]
+        return html.unescape("\n\n".join(parrafos)), "Word (.docx)"
+    texto, enc = decodificar(open(ruta, "rb").read())
+    if EXT in ("html", "htm"):
+        texto = re.sub(r"(?is)<(script|style).*?</\1>", " ", texto)
+        texto = re.sub(r"(?i)<(br|/p|/div|/li|/h\d|/tr)[^>]*>", "\n\n", texto)
+        texto = html.unescape(re.sub(r"<[^>]+>", " ", texto))
+        return texto, f"HTML ({enc})"
+    return texto, f"texto plano ({enc})"
+
+
+# Términos que se cuentan en cada párrafo de un documento (sin tildes, en mayúsculas)
+TERMINOS_TEXTO = {
+    "DIABETES": r"DIABET", "HIPERTENSION": r"HIPERTENS|PRESION ALTA", "OBESIDAD": r"OBES|SOBREPESO",
+    "GLUCOSA": r"GLUCOS|GLICEM|HBA1C|HEMOGLOBINA GLIC", "INSULINA": r"INSULIN", "HOSPITALIZACION": r"HOSPITALIZ",
+    "EMERGENCIA": r"EMERGENC|URGENC", "COMPLICACIONES": r"AMPUT|PIE DIABET|RETINOP|NEUROPAT|NEFROP|RENAL|DIALISIS",
+    "MORTALIDAD": r"MORTAL|FALLEC|DEFUNC", "ACCESO_SALUD": r"ESTABLECIMIENTO|IPRESS|POSTA|CENTRO DE SALUD|HOSPITAL",
+    "POBREZA": r"POBREZA|POBRE|VULNERAB",
+}
+CLINICOS = ["DIABETES", "HIPERTENSION", "OBESIDAD", "GLUCOSA", "INSULINA", "HOSPITALIZACION", "EMERGENCIA",
+            "COMPLICACIONES", "MORTALIDAD"]
+
+
+def texto_a_tabla(texto, territorios):
+    """Documento -> una fila por territorio del SIS mencionado (departamento, provincia o distrito) con cuántas
+    veces aparece y los términos clínicos de los párrafos donde se menciona."""
+    sin_tilde = lambda x: re.sub(r"\s+", " ", unicodedata.normalize("NFKD", x).encode("ascii", "ignore").decode().upper())
+    parrafos = [p for p in re.split(r"\n\s*\n", texto) if p.strip()]
+    if len(parrafos) < 3:
+        parrafos = [x for x in texto.splitlines() if x.strip()]
+    deps = {d for d, _, _ in territorios}
+    provs, dists = collections.defaultdict(set), collections.defaultdict(set)
+    for d, p, di in territorios:
+        provs[p].add(d)
+        dists[di].add((d, p))
+    # Solo nombres sin ambigüedad: una provincia o distrito que se repite en el país no se puede ubicar
+    provs = {k: next(iter(v)) for k, v in provs.items() if len(v) == 1 and k not in deps and len(k) >= 4}
+    dists = {k: next(iter(v)) for k, v in dists.items() if len(v) == 1 and k not in deps and k not in provs and len(k) >= 5}
+    rx = {nivel: re.compile(r"\b(" + "|".join(sorted(map(re.escape, nombres), key=len, reverse=True)) + r")\b")
+          for nivel, nombres in (("dep", deps), ("prov", provs), ("dist", dists)) if nombres}
+    rx_t = {k: re.compile(r"\b(?:" + v + ")") for k, v in TERMINOS_TEXTO.items()}
+
+    acum, parr_clinicos, totales = {}, 0, collections.Counter()
+    for p in parrafos:
+        u = sin_tilde(p)
+        cnt = {k: len(r.findall(u)) for k, r in rx_t.items()}
+        totales.update(cnt)
+        parr_clinicos += any(cnt[k] for k in CLINICOS)
+        lugares = set()
+        for nivel, r in rx.items():
+            for nombre in r.findall(u):
+                lugares.add((nombre, None, None) if nivel == "dep" else
+                            (provs[nombre], nombre, None) if nivel == "prov" else (*dists[nombre], nombre))
+        for lugar in lugares:
+            a = acum.setdefault(lugar, collections.Counter())
+            a["MENCIONES"] += 1
+            a.update({f"T_{k}": v for k, v in cnt.items()})
+    filas = [{"DEPARTAMENTO": d, "PROVINCIA": p, "DISTRITO": di, **c} for (d, p, di), c in acum.items()]
+    if not filas:                                       # sin territorios: una fila con los totales del documento
+        filas = [{"DEPARTAMENTO": None, "PROVINCIA": None, "DISTRITO": None, "MENCIONES": 0,
+                  **{f"T_{k}": v for k, v in totales.items()}}]
+    cols = ["DEPARTAMENTO", "PROVINCIA", "DISTRITO", "MENCIONES"] + [f"T_{k}" for k in TERMINOS_TEXTO]
+    info = {"palabras": len(texto.split()), "parrafos": len(parrafos), "parrafos_clinicos": parr_clinicos,
+            "territorios_mencionados": len(acum),
+            "terminos": {k: v for k, v in totales.most_common() if v}}
+    return filas_a_df(filas, cols), info
+
+
+def ingestar(territorios):
+    """Bronze -> tabla Spark. Devuelve (df, info de formato, tipo de dato, info de texto o None)."""
+    ruta_s3, tipo = f"s3://{B}/{KEY}", TIPO_EXT.get(EXT)
+    if tipo is None:
+        raise ValueError(f"Formato .{EXT or '?'} no soportado.")
+    if EXT == "parquet":
+        return spark.read.parquet(ruta_s3), {"formato": "parquet"}, tipo, None
+    if EXT in ("json", "jsonl"):
+        df = spark.read.option("multiLine", EXT == "json").json(ruta_s3)
+        if df.columns == ["_corrupt_record"]:
+            df = spark.read.json(ruta_s3)              # JSON por líneas aunque se llame .json
+        return aplanar(df), {"formato": EXT}, tipo, None
+    if EXT in ("csv", "tsv", "txt"):
+        head = s3.get_object(Bucket=B, Key=KEY, Range="bytes=0-65535")["Body"].read()
+        if GZ:
+            head = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(head)
+        head = head[: head.rfind(b"\n")] if b"\n" in head else head
+        texto, enc = decodificar(head)
+        sep = detectar_separador(texto) or ("\t" if EXT == "tsv" else "," if EXT == "csv" else None)
+        if sep:
+            df = (spark.read.option("header", True).option("sep", sep).option("encoding", enc)
+                  .option("mode", "PERMISSIVE").csv(ruta_s3))
+            return df, {"formato": "csv" if EXT != "tsv" else "tsv", "separador": {"\t": "tab"}.get(sep, sep),
+                        "codificacion": enc}, "estructurado", None
+    ruta = descargar()
+    if EXT == "xml":
+        df, info = leer_xml(ruta)
+        return df, info, tipo, None
+    if EXT == "xlsx":
+        df, info = leer_excel(ruta)
+        return df, info, tipo, None
+    texto, metodo = extraer_texto(ruta)
+    df, info = texto_a_tabla(texto, territorios)
+    return df, {"formato": EXT, "extraccion": metodo}, "no estructurado", info
+
+
+GOLD_DS = [("id", "string"), ("archivo", "string"), ("tipo_dato", "string"), ("formato", "string"),
+           ("filas", "int64"), ("columnas", "int64"), ("nivel_vinculo", "string"), ("cobertura_pct", "float64"),
+           ("relevancia_pct", "float64"), ("completitud_pct", "float64"), ("auc_pr_base", "float64"),
+           ("auc_pr_con_dataset", "float64"), ("ganancia_auc_pr_pct", "float64"),
+           ("importancia_nuevas_pct", "float64"), ("p_vinculacion", "float64"), ("p_relevancia", "float64"),
+           ("p_calidad", "float64"), ("p_senal", "float64"), ("puntaje", "int64"), ("veredicto", "string"),
+           ("aporta", "int64"), ("corte_sis", "string"), ("fecha_evaluacion", "string")]
+GOLD_VAR = [("id", "string"), ("archivo", "string"), ("tipo_dato", "string"), ("variable", "string"),
+            ("auc", "float64"), ("fuga", "int64")]
+
+
+def escribir_parquet(key, filas, columnas):
+    """Un archivo Parquet por evaluación con tipos fijos (los mismos de la tabla del catálogo)."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    if not filas:
+        s3.delete_object(Bucket=B, Key=key)
+        return
+    esquema = pa.schema([(n, getattr(pa, t)()) for n, t in columnas])
+    buf = io.BytesIO()
+    pq.write_table(pa.Table.from_pylist(filas, schema=esquema), buf)
+    s3.put_object(Bucket=B, Key=key, Body=buf.getvalue())
+
+
+def escribir_gold(rep):
+    v = (rep.get("vinculo") or {}).get("elegido") or {}
+    s, p = rep.get("senal") or {}, rep.get("puntajes") or {}
+    num = lambda x: None if x is None else float(x)
+    fila = {"id": RID, "archivo": ARCHIVO, "tipo_dato": rep.get("tipo_dato"),
+            "formato": (rep.get("formato") or {}).get("formato"), "filas": int(rep.get("filas") or 0),
+            "columnas": int(rep.get("columnas_total") or 0), "nivel_vinculo": v.get("nivel", "ninguno"),
+            "cobertura_pct": float(v.get("cobertura_afiliados_pct", 0.0)),
+            "relevancia_pct": num((rep.get("relevancia") or {}).get("pct")),
+            "completitud_pct": num((rep.get("calidad") or {}).get("completitud_pct")),
+            "auc_pr_base": num(s.get("auc_pr_base")), "auc_pr_con_dataset": num(s.get("auc_pr_con_dataset")),
+            "ganancia_auc_pr_pct": num(s.get("ganancia_auc_pr_pct")),
+            "importancia_nuevas_pct": num(s.get("importancia_variables_nuevas_pct")),
+            "p_vinculacion": num(p.get("vinculacion")), "p_relevancia": num(p.get("relevancia")),
+            "p_calidad": num(p.get("calidad")), "p_senal": num(p.get("senal")), "puntaje": int(rep["puntaje"]),
+            "veredicto": rep["veredicto"], "aporta": int(rep["veredicto"] == "Útil"),
+            "corte_sis": rep.get("corte_sis"), "fecha_evaluacion": rep["fin"][:19].replace("T", " ")}
+    variables = ([{"variable": t["variable"], "auc": float(t["auc"]), "fuga": 0} for t in s.get("top_variables", [])]
+                 + [{"variable": t["variable"], "auc": float(t["auc"]), "fuga": 1} for t in s.get("posibles_fugas", [])])
+    escribir_parquet(f"gold/eval_datasets/{RID}.parquet", [fila], GOLD_DS)
+    escribir_parquet(f"gold/eval_variables/{RID}.parquet",
+                     [{"id": RID, "archivo": ARCHIVO, "tipo_dato": rep.get("tipo_dato"), **x} for x in variables],
+                     GOLD_VAR)
 
 
 def auc(df, col, label="label"):
@@ -118,9 +395,32 @@ rep = {"id": RID, "archivo": ARCHIVO, "key": KEY, "estado": "procesando", "inici
 guardar(rep)
 
 try:
-    # ---------- 1. Lectura y perfil ----------
-    raw, formato = leer_dataset()
-    rep["formato"] = formato
+    # ---------- 1. Base SIS: último corte de Silver (también da el diccionario de territorios) ----------
+    silver = spark.read.parquet(f"s3://{B}/silver/sis/afiliados_limpio/")
+    corte = silver.agg(F.max("FECHA_CORTE")).first()[0]
+    if corte is None:
+        raise ValueError("Aún no hay cortes del SIS en Silver: sube primero un corte para poder comparar.")
+    base =(silver.filter(F.col("FECHA_CORTE") == corte)
+            .withColumn("label", F.col("hospitalizado").cast("double"))
+            .dropna(subset=["label"] + CAT_BASE + BIN_BASE + NUM_BASE)
+            .withColumn("k_codigo", F.upper(F.trim(F.col("CODIGO_ANONIMIZADO"))))
+            .withColumn("k_ubigeo", norm_ubigeo(F.col("UBIGEO")))
+            .withColumn("k_dep", norm_texto(F.col("DEPARTAMENTO")))
+            .withColumn("k_prov", norm_texto(F.col("PROVINCIA")))
+            .withColumn("k_dist", norm_texto(F.col("DISTRITO")))
+            .withColumn("k_perfil", F.concat_ws("|", F.col("grupo_edad"), F.col("sexo_norm")))
+            .cache())
+    n_base = base.count()
+    rep["corte_sis"] = str(corte)
+    rep["afiliados_sis"] = n_base
+
+    territorios = [tuple(r) for r in base.select("k_dep", "k_prov", "k_dist").dropna().distinct().collect()]
+
+    # ---------- 2. Bronze -> Silver: lectura, transformación y perfil ----------
+    raw, formato, tipo_dato, info_texto = ingestar(territorios)
+    rep.update({"formato": formato, "tipo_dato": tipo_dato})
+    if info_texto:
+        rep["texto"] = info_texto
     nombres, vistos = [], {}
     for c in raw.columns:
         n = norm_nombre(c)
@@ -133,9 +433,11 @@ try:
     for c, t in df.dtypes:
         if t == "string":
             df = df.withColumn(c, F.when(F.trim(F.col(c)) == "", None).otherwise(F.trim(F.col(c))))
-    df = df.cache()
+    df.write.mode("overwrite").parquet(f"s3://{B}/silver/explorar/{RID}/")     # capa Silver del dato nuevo
+    df = spark.read.parquet(f"s3://{B}/silver/explorar/{RID}/").cache()
     n_filas = df.count()
     rep["filas"] = n_filas
+    rep["capas"] = {"bronze": KEY, "silver": f"silver/explorar/{RID}/", "gold": f"gold/eval_datasets/{RID}.parquet"}
     if n_filas == 0:
         raise ValueError("El archivo no tiene filas de datos.")
 
@@ -171,28 +473,11 @@ try:
     completitud = sum(100 - p["nulos_pct"] for p in perfil) / len(perfil)
     tematicas = {k: [p["nombre"] for p in perfil if k in p["tematica"]] for k in TERMINOS}
     rel_pct = sum(1 for p in perfil if p["tematica"]) / len(perfil)
-    rep["relevancia"] = {"pct_columnas": round(100 * rel_pct, 1), **tematicas}
+    if info_texto:                     # en texto, la relevancia es la proporción de párrafos con términos clínicos
+        rel_pct = info_texto["parrafos_clinicos"] / max(info_texto["parrafos"], 1)
+    rep["relevancia"] = {"pct": round(100 * rel_pct, 1), **tematicas}
     rep["calidad"] = {"completitud_pct": round(completitud, 1),
                       "duplicados": n_filas - df.dropDuplicates().count()}
-
-    # ---------- 2. Base SIS: último corte de Silver ----------
-    silver = spark.read.parquet(f"s3://{B}/silver/sis/afiliados_limpio/")
-    corte = silver.agg(F.max("FECHA_CORTE")).first()[0]
-    if corte is None:
-        raise ValueError("Aún no hay cortes del SIS en Silver: sube primero un corte para poder comparar.")
-    base =(silver.filter(F.col("FECHA_CORTE") == corte)
-            .withColumn("label", F.col("hospitalizado").cast("double"))
-            .dropna(subset=["label"] + CAT_BASE + BIN_BASE + NUM_BASE)
-            .withColumn("k_codigo", F.upper(F.trim(F.col("CODIGO_ANONIMIZADO"))))
-            .withColumn("k_ubigeo", norm_ubigeo(F.col("UBIGEO")))
-            .withColumn("k_dep", norm_texto(F.col("DEPARTAMENTO")))
-            .withColumn("k_prov", norm_texto(F.col("PROVINCIA")))
-            .withColumn("k_dist", norm_texto(F.col("DISTRITO")))
-            .withColumn("k_perfil", F.concat_ws("|", F.col("grupo_edad"), F.col("sexo_norm")))
-            .cache())
-    n_base = base.count()
-    rep["corte_sis"] = str(corte)
-    rep["afiliados_sis"] = n_base
 
     # ---------- 3. Vinculación: llaves candidatas por nombre de columna ----------
     def primera(*pistas):
@@ -330,12 +615,16 @@ try:
     p_cal = round(15 * completitud / 100, 1)
     g = senal.get("ganancia_auc_pr_pct", 0.0) if senal["evaluada"] else 0.0
     mejor_auc = max([t["auc"] for t in senal.get("top_variables", [])] or [0.5])
-    p_sen = 40 if g >= 10 else 32 if g >= 5 else 24 if g >= 2 else 14 if g >= 0.5 else 8 if mejor_auc >= 0.6 else 0
+    # Una ganancia < 1 % está dentro de la variación del propio bosque (un índice aleatorio dio +0.7 %)
+    p_sen = 40 if g >= 10 else 32 if g >= 5 else 24 if g >= 2 else 14 if g >= 1 else 8 if mejor_auc >= 0.6 else 0
     puntaje = round(p_vin + p_rel + p_cal + p_sen)
+    if p_sen == 0:                    # sin señal predictiva el dato no aporta, aunque se vincule y esté completo
+        puntaje = min(puntaje, 35)
     if not elegido:
         veredicto = "No útil"
     else:
-        veredicto = "Útil" if puntaje >= 65 and p_sen >= 24 else "Potencialmente útil" if puntaje >= 40 else "No útil"
+        veredicto = ("Útil" if puntaje >= 65 and p_sen >= 24 else
+                     "Potencialmente útil" if puntaje >= 40 and p_sen >= 8 else "No útil")
 
     razones, recs = [], []
     if elegido:
@@ -359,20 +648,34 @@ try:
         razones.append("Se excluyeron por posible fuga de información (describen el mismo evento): "
                        + ", ".join(nombres_fuga) + ".")
     tem = [k for k in TERMINOS if tematicas[k]]
-    razones.append(f"Relevancia temática: {round(100 * rel_pct)} % de las columnas son del dominio"
-                   + (f" ({', '.join(tem)})." if tem else "."))
+    if info_texto:
+        razones.insert(0, f"Documento {tipo_dato} ({formato.get('extraccion')}): {info_texto['palabras']} palabras, "
+                          f"{info_texto['parrafos']} párrafos; se transformó en una tabla de "
+                          f"{info_texto['territorios_mencionados']} territorios mencionados.")
+        razones.append(f"Relevancia temática: {round(100 * rel_pct)} % de los párrafos tratan temas clínicos"
+                       + (" (" + ", ".join(list(info_texto["terminos"])[:4]).lower() + ")." if info_texto["terminos"] else "."))
+        if not info_texto["territorios_mencionados"]:
+            recs.append("El texto no menciona departamentos, provincias ni distritos del SIS: no se puede cruzar con "
+                        "los afiliados. Sirve como contexto, no como variable del modelo.")
+    else:
+        razones.append(f"Relevancia temática: {round(100 * rel_pct)} % de las columnas son del dominio"
+                       + (f" ({', '.join(tem)})." if tem else "."))
     if completitud < 80:
         recs.append(f"Completitud baja ({completitud:.0f} %): revisa columnas con muchos vacíos.")
     if elegido and cob < 0.5:
         recs.append("La cobertura es baja: una llave más fina (UBIGEO o código) haría la evaluación más confiable.")
     if veredicto == "Útil":
         recs.append("Incorpóralo al modelo: agrega estas variables al job 03 (entrenamiento) y al 04 (inferencia).")
+    elif elegido and senal["evaluada"] and p_sen == 0:
+        recs.append("Se cruza bien con el SIS pero no mejora la predicción (ganancia < 1 %, AUC ≈ 0.5): "
+                    "sus variables no se relacionan con la hospitalización.")
     elif veredicto == "Potencialmente útil":
         recs.append("Aporta poco por sí solo: conviene combinarlo con otras fuentes o un nivel geográfico más fino.")
 
     rep.update({"estado": "completado", "fin": ahora(), "puntaje": puntaje, "veredicto": veredicto,
                 "puntajes": {"vinculacion": p_vin, "relevancia": p_rel, "calidad": p_cal, "senal": p_sen},
                 "razones": razones, "recomendaciones": recs})
+    escribir_gold(rep)                                                            # capa Gold -> dashboard
     guardar(rep)
     print(json.dumps({k: rep[k] for k in ("archivo", "puntaje", "veredicto", "razones")}, ensure_ascii=False, indent=2))
 except Exception as exc:

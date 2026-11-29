@@ -365,7 +365,7 @@ td:last-child{text-align:right}
           </div>
           <div id="libreFields" class="field hidden">
             <span class="lbl">¿Sirve para el problema?</span>
-            <p class="note">Cualquier CSV, JSON o Parquet. Se cruza con los afiliados del último corte (código, UBIGEO, distrito, departamento o edad + sexo) y se mide si mejora la predicción de hospitalización.</p>
+            <p class="note"><b>Estructurados</b> (CSV, Excel, Parquet) · <b>semiestructurados</b> (JSON, XML) · <b>no estructurados</b> (PDF, Word, TXT, HTML, imágenes). Se transforman a una tabla en Silver, se cruzan con los afiliados del último corte (código, UBIGEO, distrito, departamento o edad + sexo) y se mide si mejoran la predicción de hospitalización. El resultado llega al dashboard.</p>
           </div>
 
           <div class="drop" id="drop" role="button" tabindex="0" aria-describedby="dropHint">
@@ -429,7 +429,7 @@ const store = {get: (k) => { try { return sessionStorage.getItem(k); } catch { r
 let code = store.get("sis_code") || "";
 let mode = "sis", queue = [], timer = null, busy = false, last = null, seenCuts = null, tick = null;
 let lastEval = null, seenEvals = null;
-const LIBRE_RE = /\.(csv|txt|tsv|json|jsonl|parquet)(\.gz)?$/;
+const LIBRE_RE = /\.((csv|tsv|json|jsonl)(\.gz)?|xlsx|parquet|xml|pdf|docx|txt|md|html?|png|jpe?g)$/;
 
 /* ---------- utilidades ---------- */
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -514,7 +514,7 @@ function setMode(m) {
   $("#sisFields").classList.toggle("hidden", m !== "sis"); $("#mimicFields").classList.toggle("hidden", m !== "mimic");
   $("#libreFields").classList.toggle("hidden", m !== "libre");
   $("#picker").multiple = m === "mimic";
-  $("#picker").accept = {sis: ".csv", mimic: ".gz", libre: ".csv,.gz,.txt,.tsv,.json,.jsonl,.parquet"}[m];
+  $("#picker").accept = {sis: ".csv", mimic: ".gz", libre: ".csv,.tsv,.xlsx,.parquet,.json,.jsonl,.xml,.gz,.pdf,.docx,.txt,.md,.html,.htm,.png,.jpg,.jpeg"}[m];
   dropIdle();
   renderQueue();
 }
@@ -546,7 +546,7 @@ function addFiles(list) {
       queue = [{file: f, pct: 0, state: ""}];
       detectCorte(f);
     } else if (mode === "libre") {
-      if (!LIBRE_RE.test(n)) { toast("Formato no soportado: usa CSV, JSON o Parquet", true); continue; }
+      if (!LIBRE_RE.test(n)) { toast("Formato no soportado: usa CSV, Excel, Parquet, JSON, XML, PDF, Word, TXT, HTML o PNG/JPG", true); continue; }
       queue = [{file: f, pct: 0, state: ""}];
     } else {
       if (!MIMIC.includes(n)) { toast(f.name + " no es un archivo MIMIC esperado", true); continue; }
@@ -729,7 +729,8 @@ function evCard(r, isNew) {
   const li = (xs) => xs.map((x) => `<li>${esc(x)}</li>`).join("");
   return `<article class="${cls}">
     ${head(`<span class="tag ${VER[r.veredicto] || ""}">${esc(r.veredicto)}</span><span class="score">${r.puntaje}<small>/100</small></span>`)}
-    <div class="when">${esc(fmtDate(r.fin))} · corte SIS ${esc(r.corte_sis || "—")}</div>
+    <div class="when">${r.tipo_dato ? `<span class="tag">${esc(r.tipo_dato)}</span> ` : ""}${esc(fmtDate(r.fin))} · corte SIS ${esc(r.corte_sis || "—")}</div>
+    ${r.capas ? `<div class="when">raw → silver/explorar → gold/eval_datasets${r.texto ? ` · texto: ${num(r.texto.palabras)} palabras, ${num(r.texto.territorios_mencionados)} territorios` : ""}</div>` : ""}
     <div class="parts">${parts.map(([k, val, max]) => `<div class="part"><div class="lbl">${k}</div><div class="v">${val ?? 0}<span>/${max}</span></div>
       <div class="meter"><i style="transform:scaleX(${Math.min(1, (val || 0) / max)})"></i></div></div>`).join("")}</div>
     <dl class="facts">${facts.map(([k, x]) => `<div><dt class="lbl">${k}</dt><dd title="${esc(x)}">${esc(x)}</dd></div>`).join("")}</dl>

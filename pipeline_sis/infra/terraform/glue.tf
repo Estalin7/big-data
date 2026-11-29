@@ -5,12 +5,14 @@ locals {
   # entrenamiento) usan FLEX (~34 % más barato, puede tardar unos minutos en arrancar); Silver y Gold quedan
   # en STANDARD porque los dispara el pipeline y la demo los muestra en vivo.
   jobs = {
-    "sis-01-ingesta-silver"   = { script = "01_ingesta_sis_silver.py", bookmark = "job-bookmark-enable", clase = "STANDARD" }
-    "sis-02-metricas-mimic"   = { script = "02_metricas_mimic.py", bookmark = "job-bookmark-disable", clase = "FLEX" }
-    "sis-03-entrenamiento-rf" = { script = "03_entrenamiento_modelo.py", bookmark = "job-bookmark-disable", clase = "FLEX" }
-    "sis-04-inferencia-gold"  = { script = "04_inferencia_gold.py", bookmark = "job-bookmark-disable", clase = "STANDARD" }
-    # Evalúa si un dataset cualquiera subido a raw/explorar/ sirve para el problema (lo dispara EventBridge)
-    "sis-05-evaluar-dataset" = { script = "05_evaluar_dataset.py", bookmark = "job-bookmark-disable", clase = "STANDARD" }
+    "sis-01-ingesta-silver"   = { script = "01_ingesta_sis_silver.py", bookmark = "job-bookmark-enable", clase = "STANDARD", modulos = "" }
+    "sis-02-metricas-mimic"   = { script = "02_metricas_mimic.py", bookmark = "job-bookmark-disable", clase = "FLEX", modulos = "" }
+    "sis-03-entrenamiento-rf" = { script = "03_entrenamiento_modelo.py", bookmark = "job-bookmark-disable", clase = "FLEX", modulos = "" }
+    "sis-04-inferencia-gold"  = { script = "04_inferencia_gold.py", bookmark = "job-bookmark-disable", clase = "STANDARD", modulos = "" }
+    # Evalúa si cualquier dato subido a raw/explorar/ (estructurado, semiestructurado o no estructurado) aporta
+    # al problema. pypdf y openpyxl leen PDF y Excel; Glue los instala al arrancar (~30 s).
+    "sis-05-evaluar-dataset" = { script = "05_evaluar_dataset.py", bookmark = "job-bookmark-disable", clase = "STANDARD",
+    modulos = "pypdf==4.3.1,openpyxl==3.1.5" }
   }
 }
 
@@ -39,14 +41,14 @@ resource "aws_glue_job" "this" {
     python_version  = "3"
   }
 
-  default_arguments = {
+  default_arguments = merge({
     "--BUCKET"              = aws_s3_bucket.lake.id
     "--job-bookmark-option" = each.value.bookmark
     "--TempDir"             = "s3://${aws_s3_bucket.lake.id}/tmp/"
     # Sin métricas personalizadas de CloudWatch (se cobran por métrica); los logs del job bastan
     "--enable-metrics"      = "false"
     "--enable-job-insights" = "false"
-  }
+  }, { for k, v in { "--additional-python-modules" = each.value.modulos } : k => v if v != "" })
 
   execution_property { max_concurrent_runs = 1 }
   depends_on = [aws_s3_object.scripts]

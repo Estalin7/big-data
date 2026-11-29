@@ -28,7 +28,15 @@ def eval_view(ev):
     if el < EVAL_S:
         return {**base, "estado": "procesando"}
     util = "ubigeo" in ev["archivo"] or "distrit" in ev["archivo"]
-    return {**base, "estado": "completado", "fin": iso(ev["start"] + EVAL_S), "filas": 1874,
+    ext = ev["archivo"].lower().rsplit(".", 1)[-1]
+    tipo = ("semiestructurado" if ext in ("json", "jsonl", "xml") else
+            "no estructurado" if ext in ("pdf", "docx", "txt", "md", "html", "htm", "png", "jpg", "jpeg") else "estructurado")
+    extra = {"tipo_dato": tipo, "capas": {"bronze": ev["key"], "silver": f"silver/explorar/{ev['id']}/",
+                                          "gold": f"gold/eval_datasets/{ev['id']}.parquet"}}
+    if tipo == "no estructurado":
+        extra["texto"] = {"palabras": 4210, "parrafos": 96, "parrafos_clinicos": 41, "territorios_mencionados": 0,
+                          "terminos": {"DIABETES": 58, "HOSPITALIZACION": 12}}
+    return {**base, **extra, "estado": "completado", "fin": iso(ev["start"] + EVAL_S), "filas": 1874,
             "columnas_total": 9, "corte_sis": "2023-03-31",
             "puntaje": 71 if util else 22, "veredicto": "Útil" if util else "No útil",
             "puntajes": {"vinculacion": 28.9, "relevancia": 9.0, "calidad": 14.2, "senal": 24} if util

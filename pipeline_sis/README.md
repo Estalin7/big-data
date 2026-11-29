@@ -43,26 +43,38 @@ CSV nuevo en s3://…/raw/sis/afiliados/
 6. Alternativa sin frontend: Actions → *Ejecutar job de Glue*.
 
 ## Evaluar cualquier dataset (¿sirve para el problema?)
-Pestaña **Explorar** del frontend: se sube cualquier CSV (también `.csv.gz`, `.txt`), JSON o Parquet a `raw/explorar/` y
-EventBridge lanza `sis-evaluar-dataset` → Glue `05_evaluar_dataset.py`. En unos 5 minutos aparece el informe en el panel
-*Evaluación de datasets*:
+Pestaña **Explorar** del frontend: se sube un archivo de **cualquier tipo de dato** a `raw/explorar/` y EventBridge lanza
+`sis-evaluar-dataset` → Glue `05_evaluar_dataset.py`, que lo lleva por las mismas capas del lago:
+
+| Tipo | Formatos | Transformación (Bronze → Silver) |
+|---|---|---|
+| Estructurado | `.csv` `.csv.gz` `.tsv` `.txt` delimitado, `.xlsx`, `.parquet` | Separador y codificación detectados; primera hoja de Excel |
+| Semiestructurado | `.json` `.jsonl` (`.gz`), `.xml` | Objetos anidados → columnas `padre_hijo`, una lista de objetos → filas; en XML se detecta el elemento que se repite |
+| No estructurado | `.pdf` `.docx` `.txt` `.md` `.html` `.png` `.jpg` | Se extrae el texto (pypdf, XML de Word, OCR con Amazon Textract para imágenes) y se convierte en una tabla por **territorio del SIS mencionado** con conteos de términos clínicos (diabetes, hospitalización, insulina, complicaciones…) |
+
+La tabla transformada queda en `silver/explorar/<id>/` (Parquet) y el resultado en Gold (`gold/eval_datasets/`,
+`gold/eval_variables/`, tablas `eval_datasets` y `eval_variables` en Athena) para la hoja *Aporte de nuevos datos* del
+dashboard. En unos 5 minutos aparece también el informe en el panel *Evaluación de datasets* del frontend:
 
 | Paso | Qué mide |
 |---|---|
 | Perfil | Filas, columnas, tipo, % de nulos y valores distintos de cada columna (separador y codificación detectados solos) |
-| Relevancia | % de columnas con términos del dominio: clínicos (glucosa, HbA1c, IMC…), territoriales (UBIGEO, pobreza, establecimientos…) y demográficos |
+| Relevancia | % de columnas con términos del dominio: clínicos (glucosa, HbA1c, IMC…), territoriales (UBIGEO, pobreza, establecimientos…) y demográficos; en texto, % de párrafos con términos clínicos |
 | Vinculación | Cruce con los afiliados del último corte, de la llave más fina a la más gruesa: `CODIGO_ANONIMIZADO` › `UBIGEO` › distrito › provincia › departamento › edad + sexo |
 | Señal | AUC univariado de cada variable nueva y ganancia de **AUC-PR** de un Random Forest base (mismas variables del job 03) frente a base + dataset, con la misma partición y semilla |
 
 **Puntaje 0-100** = vinculación (30) + relevancia (15) + calidad (15) + señal (40). *Útil* ≥ 65 con ganancia de AUC-PR ≥ 2 %;
-*Potencialmente útil* ≥ 40; si no se puede cruzar con el SIS es *No útil* y el informe dice qué llave agregar.
+*Potencialmente útil* ≥ 40 con alguna señal; si no se puede cruzar con el SIS es *No útil* y el informe dice qué llave
+agregar. Sin señal (ganancia < 1 % y AUC < 0.6) el puntaje se limita a 35: un dato que se cruza bien pero no predice no
+aporta. Prueba de control: un índice aleatorio por UBIGEO da *No útil*; una tasa de hospitalización previa por UBIGEO,
+*Útil* (+18.9 % de AUC-PR).
 Variables que describen el mismo evento (hospitalizaciones del trimestre) o con AUC ≥ 0.95 se excluyen como posible fuga.
 Los archivos de `raw/explorar/` se borran a los 7 días; los informes quedan en `reports/evaluaciones/`.
 
 ## Seguridad del frontend
 - Sitio privado en S3 detrás de CloudFront (HTTPS) con cabeceras de seguridad; el bucket de datos nunca es público.
 - La API exige el código de acceso (se guarda solo su hash SHA-256 en la Lambda) y tiene límite de peticiones.
-- Las subidas son POST firmados de 15 minutos con tamaño máximo (2 GB) y solo hacia `raw/sis/afiliados/` y `raw/mimic/hosp/`.
+- Las subidas son POST firmados de 15 minutos con tamaño máximo (2 GB) y solo hacia `raw/sis/afiliados/`, `raw/mimic/hosp/` y `raw/explorar/`.
 - Es un control de acceso de nivel académico. Para producción: Amazon Cognito (usuarios individuales), WAF y dominio propio.
 
 ## Costo mínimo (proyecto de una sola entrega)

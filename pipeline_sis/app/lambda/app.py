@@ -25,7 +25,10 @@ glue = boto3.client("glue", region_name=REGION)
 MIMIC_FILES = {"patients.csv.gz", "admissions.csv.gz", "diagnoses_icd.csv.gz"}
 JOBS = {"mimic": "sis-02-metricas-mimic", "train": "sis-03-entrenamiento-rf"}
 STEPS = ["IngestaSilver", "InferenciaGold"]
-LIBRE_EXT = (".csv", ".csv.gz", ".txt", ".tsv", ".json", ".jsonl", ".parquet")
+# estructurados · semiestructurados · no estructurados (el job 05 elige la transformación por extensión)
+LIBRE_EXT = (".csv", ".csv.gz", ".tsv", ".xlsx", ".parquet",
+             ".json", ".json.gz", ".jsonl", ".jsonl.gz", ".xml",
+             ".pdf", ".docx", ".txt", ".md", ".html", ".htm", ".png", ".jpg", ".jpeg")
 
 
 class ApiError(Exception):
@@ -61,7 +64,7 @@ def presign(body):
     elif dataset == "libre":
         ext = next((e for e in sorted(LIBRE_EXT, key=len, reverse=True) if name.endswith(e)), None)
         if not ext:
-            raise ApiError(400, "Formato no soportado. Usa CSV (.csv, .csv.gz, .txt), JSON o Parquet.")
+            raise ApiError(400, "Formato no soportado. Usa CSV, TSV, Excel, Parquet, JSON, XML, PDF, Word, TXT, MD, HTML o imagen PNG/JPG.")
         base = re.sub(r"[^a-z0-9]+", "_", name[: -len(ext)]).strip("_")[:60] or "dataset"
         stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S")
         key = f"raw/explorar/{stamp}_{base}{ext}"

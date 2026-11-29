@@ -27,6 +27,10 @@ data "aws_iam_policy_document" "glue_s3" {
     actions   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
     resources = ["${aws_s3_bucket.lake.arn}/*"]
   }
+  statement { # OCR de imágenes subidas a Explorar (datos no estructurados); se cobra por página
+    actions   = ["textract:DetectDocumentText"]
+    resources = ["*"]
+  }
 }
 
 resource "aws_iam_role_policy" "glue_s3" {
