@@ -9,6 +9,8 @@ locals {
     "sis-02-metricas-mimic"   = { script = "02_metricas_mimic.py", bookmark = "job-bookmark-disable", clase = "FLEX" }
     "sis-03-entrenamiento-rf" = { script = "03_entrenamiento_modelo.py", bookmark = "job-bookmark-disable", clase = "FLEX" }
     "sis-04-inferencia-gold"  = { script = "04_inferencia_gold.py", bookmark = "job-bookmark-disable", clase = "STANDARD" }
+    # Evalúa si un dataset cualquiera subido a raw/explorar/ sirve para el problema (lo dispara EventBridge)
+    "sis-05-evaluar-dataset" = { script = "05_evaluar_dataset.py", bookmark = "job-bookmark-disable", clase = "STANDARD" }
   }
 }
 

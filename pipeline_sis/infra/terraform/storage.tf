@@ -38,6 +38,12 @@ resource "aws_s3_bucket_lifecycle_configuration" "lake" {
     expiration { days = 7 }
   }
   rule {
+    id     = "limpiar-datasets-explorados"
+    status = "Enabled"
+    filter { prefix = "raw/explorar/" }
+    expiration { days = 7 } # solo se usan para evaluar; el informe queda en reports/evaluaciones/
+  }
+  rule {
     id     = "limpiar-athena-results"
     status = "Enabled"
     filter { prefix = "athena-results/" }

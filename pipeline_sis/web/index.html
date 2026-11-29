@@ -113,6 +113,7 @@ ol,ul{list-style:none}
 .tag.ok{color:var(--fg)} .tag.ok::before{background:var(--fg-2)}
 .tag.run{color:var(--accent)} .tag.run::before{animation:breathe 1.2s ease-in-out infinite}
 .tag.bad{color:var(--danger)}
+.tag.good{color:var(--accent)}
 @keyframes breathe{50%{opacity:.3}}
 
 /* ═════════════ Setup (recorrido de la demo) ═════════════ */
@@ -165,9 +166,10 @@ ol,ul{list-style:none}
 }
 
 /* ═════════════ Segmented ═════════════ */
-.seg{position:relative;display:grid;grid-template-columns:1fr 1fr;padding:2px;border:1px solid var(--line);border-radius:8px;background:var(--raise)}
-.seg .pill{position:absolute;top:2px;bottom:2px;left:2px;width:calc(50% - 2px);border-radius:6px;background:var(--panel);border:1px solid var(--line-2);transition:transform 200ms var(--ease-out)}
+.seg{position:relative;display:grid;grid-template-columns:repeat(3,1fr);padding:2px;border:1px solid var(--line);border-radius:8px;background:var(--raise)}
+.seg .pill{position:absolute;top:2px;bottom:2px;left:2px;width:calc((100% - 4px) / 3);border-radius:6px;background:var(--panel);border:1px solid var(--line-2);transition:transform 200ms var(--ease-out)}
 .seg[data-mode="mimic"] .pill{transform:translateX(100%)}
+.seg[data-mode="libre"] .pill{transform:translateX(200%)}
 .seg button{position:relative;z-index:1;height:28px;border:0;background:none;font-size:13px;font-weight:500;color:var(--fg-3);cursor:pointer;transition:color 150ms ease}
 .seg button[aria-pressed="true"]{color:var(--fg)}
 
@@ -242,6 +244,36 @@ table{width:100%;border-collapse:collapse;font:12.5px var(--mono);font-variant-n
 td{height:34px;padding:0 16px 0 0;border-top:1px solid var(--line);color:var(--fg-2);white-space:nowrap}
 td:first-child{padding-left:16px}
 td:last-child{text-align:right}
+
+/* ═════════════ Evaluación de datasets ═════════════ */
+.note{font-size:12.5px;line-height:1.5;color:var(--fg-3)}
+.note.err{color:var(--danger)}
+.ev{padding:14px 16px 16px;border-top:1px solid var(--line)}
+.ev.new{animation:rise 220ms var(--ease-out) both}
+.ev-h{display:flex;align-items:center;gap:12px}
+.ev-h .name{flex:1;min-width:0;font:500 13px var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.score{font:600 20px/1 var(--mono);font-variant-numeric:tabular-nums}
+.score small{font-size:12px;font-weight:500;color:var(--fg-3)}
+.when{font:12px var(--mono);color:var(--fg-3);margin:4px 0 14px}
+.parts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:14px}
+.part .v{font:500 13px var(--mono);font-variant-numeric:tabular-nums;margin-top:3px}
+.part .v span{color:var(--fg-3)}
+.meter{height:3px;margin-top:7px;border-radius:2px;background:var(--line);overflow:hidden}
+.meter i{display:block;height:100%;background:var(--fg-2);transform-origin:left}
+.facts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px 16px;margin-bottom:14px}
+.facts dd{font:500 13px/1.3 var(--mono);font-variant-numeric:tabular-nums;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.why,.recs{display:grid;gap:5px;font-size:13px;line-height:1.5;color:var(--fg-2)}
+.why li,.recs li{position:relative;padding-left:14px}
+.why li::before,.recs li::before{content:"";position:absolute;left:2px;top:.62em;width:4px;height:4px;border-radius:50%;background:var(--fg-3)}
+.recs{margin-top:10px;color:var(--fg)}
+.recs li::before{background:var(--accent)}
+.ev details{margin-top:12px}
+.ev summary{cursor:pointer;font-size:12.5px;color:var(--fg-3);width:max-content;transition:color 150ms ease}
+.ev summary:focus-visible{border-radius:4px}
+@media (hover:hover) and (pointer:fine){.ev summary:hover{color:var(--fg)}}
+.ev details table{margin-top:8px}
+.ev details td:first-child{padding-left:0;color:var(--fg)}
+@media (max-width:560px){.parts,.facts{grid-template-columns:repeat(2,minmax(0,1fr))}}
 
 /* ═════════════ Acceso ═════════════ */
 .gate{min-height:calc(100vh - 52px);display:grid;place-items:center;padding:24px 16px;transition:opacity 180ms var(--ease-out),transform 180ms var(--ease-out)}
@@ -319,6 +351,7 @@ td:last-child{text-align:right}
             <span class="pill" aria-hidden="true"></span>
             <button type="button" data-m="sis" aria-pressed="true">Corte SIS</button>
             <button type="button" data-m="mimic" aria-pressed="false">MIMIC-IV</button>
+            <button type="button" data-m="libre" aria-pressed="false">Explorar</button>
           </div>
 
           <div id="sisFields" class="field">
@@ -329,6 +362,10 @@ td:last-child{text-align:right}
           <div id="mimicFields" class="field hidden">
             <span class="lbl">Requeridos</span>
             <div class="slots" id="slots"></div>
+          </div>
+          <div id="libreFields" class="field hidden">
+            <span class="lbl">¿Sirve para el problema?</span>
+            <p class="note">Cualquier CSV, JSON o Parquet. Se cruza con los afiliados del último corte (código, UBIGEO, distrito, departamento o edad + sexo) y se mide si mejora la predicción de hospitalización.</p>
           </div>
 
           <div class="drop" id="drop" role="button" tabindex="0" aria-describedby="dropHint">
@@ -368,6 +405,13 @@ td:last-child{text-align:right}
         </section>
       </div>
     </div>
+
+    <!-- Evaluación de datasets -->
+    <section class="panel" aria-labelledby="evH">
+      <div class="ph" style="padding-bottom:12px"><h2 id="evH">Evaluación de datasets</h2><span class="lbl mono" id="evCount"></span></div>
+      <div id="evals"></div>
+      <div class="empty" id="evEmpty">Sube cualquier dataset en «Explorar» para saber si ayuda a predecir la hospitalización.</div>
+    </section>
   </div>
 </main>
 <div id="toasts" aria-live="polite"></div>
@@ -384,6 +428,8 @@ const store = {get: (k) => { try { return sessionStorage.getItem(k); } catch { r
   set: (k, v) => { try { sessionStorage.setItem(k, v); } catch {} }, del: (k) => { try { sessionStorage.removeItem(k); } catch {} }};
 let code = store.get("sis_code") || "";
 let mode = "sis", queue = [], timer = null, busy = false, last = null, seenCuts = null, tick = null;
+let lastEval = null, seenEvals = null;
+const LIBRE_RE = /\.(csv|txt|tsv|json|jsonl|parquet)(\.gz)?$/;
 
 /* ---------- utilidades ---------- */
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -446,7 +492,9 @@ async function enter(e) {
     const gate = $("#gate");
     if (REDUCED || gate.classList.contains("hidden")) showApp();
     else { gate.classList.add("out"); setTimeout(showApp, 180); }
-    last = d; render(d); schedule(d);
+    last = d; render(d);
+    lastEval = await api("/evaluaciones").catch(() => null); renderEvals(lastEval);
+    schedule(d);
   } catch (err) {
     input.setAttribute("aria-invalid", "true");
     $("#gmsg").textContent = err.status === 401 ? "Código incorrecto." : "No se pudo conectar con la API.";
@@ -464,14 +512,18 @@ function setMode(m) {
   $("#seg").dataset.mode = m;
   document.querySelectorAll("#seg button").forEach((b) => b.setAttribute("aria-pressed", b.dataset.m === m));
   $("#sisFields").classList.toggle("hidden", m !== "sis"); $("#mimicFields").classList.toggle("hidden", m !== "mimic");
-  $("#picker").multiple = m === "mimic"; $("#picker").accept = m === "sis" ? ".csv" : ".gz";
+  $("#libreFields").classList.toggle("hidden", m !== "libre");
+  $("#picker").multiple = m === "mimic";
+  $("#picker").accept = {sis: ".csv", mimic: ".gz", libre: ".csv,.gz,.txt,.tsv,.json,.jsonl,.parquet"}[m];
   dropIdle();
   renderQueue();
 }
-const dropIdle = () => {
-  $("#dropTitle").innerHTML = mode === "sis" ? "Suelta el CSV o <u>elige un archivo</u>" : "Suelta los 3 archivos o <u>elígelos</u>";
-  $("#dropHint").textContent = mode === "sis" ? "sis_afiliados_AAAAMMDD.csv" : "patients · admissions · diagnoses_icd (.csv.gz)";
+const DROP = {
+  sis: ["Suelta el CSV o <u>elige un archivo</u>", "sis_afiliados_AAAAMMDD.csv"],
+  mimic: ["Suelta los 3 archivos o <u>elígelos</u>", "patients · admissions · diagnoses_icd (.csv.gz)"],
+  libre: ["Suelta cualquier dataset o <u>elige un archivo</u>", "csv · json · parquet · hasta " + (CFG.maxGB || 2) + " GB"],
 };
+const dropIdle = () => { $("#dropTitle").innerHTML = DROP[mode][0]; $("#dropHint").textContent = DROP[mode][1]; };
 document.querySelectorAll("#seg button").forEach((b) => b.onclick = () => setMode(b.dataset.m));
 
 /* Atajos de fin de trimestre */
@@ -493,6 +545,9 @@ function addFiles(list) {
       if (!n.endsWith(".csv")) { toast("El corte SIS debe ser .csv", true); continue; }
       queue = [{file: f, pct: 0, state: ""}];
       detectCorte(f);
+    } else if (mode === "libre") {
+      if (!LIBRE_RE.test(n)) { toast("Formato no soportado: usa CSV, JSON o Parquet", true); continue; }
+      queue = [{file: f, pct: 0, state: ""}];
     } else {
       if (!MIMIC.includes(n)) { toast(f.name + " no es un archivo MIMIC esperado", true); continue; }
       queue = queue.filter((q) => q.file.name.toLowerCase() !== n).concat({file: f, pct: 0, state: ""});
@@ -536,9 +591,10 @@ function renderQueue() {
       <span class="bar"><i style="transform:scaleX(${q.pct / 100})"></i></span></div>`;
   }).join("");
   document.querySelectorAll(".rm").forEach((b) => b.onclick = () => { queue.splice(+b.dataset.i, 1); renderQueue(); });
-  const ok = queue.length && (mode === "mimic" || $("#fecha").value) && !busy;
+  const ok = queue.length && (mode !== "sis" || $("#fecha").value) && !busy;
   $("#go").disabled = !ok;
-  if (!busy) $("#go").textContent = mode === "sis" && queue.length && !$("#fecha").value ? "Elige la fecha de corte" : "Subir y procesar";
+  if (!busy) $("#go").textContent = mode === "sis" && queue.length && !$("#fecha").value ? "Elige la fecha de corte"
+    : mode === "libre" ? "Subir y evaluar" : "Subir y procesar";
 }
 
 function s3Post(p, file, onPct) {
@@ -568,7 +624,8 @@ $("#go").onclick = async () => {
   }
   busy = false; renderQueue();
   if (okCount) {
-    toast(mode === "sis" ? "Corte recibido. Pipeline iniciado." : "MIMIC cargado. Ejecuta el catálogo.");
+    toast({sis: "Corte recibido. Pipeline iniciado.", mimic: "MIMIC cargado. Ejecuta el catálogo.",
+           libre: "Dataset recibido. La evaluación tarda unos 5 minutos."}[mode]);
     setTimeout(() => { queue = queue.filter((q) => q.state === "err"); renderQueue(); }, 1600);
     refresh();
   }
@@ -617,9 +674,10 @@ function renderPipeline(d) {
   const stats = [["Cortes", d.cuts.length], ["Volumen raw", raw ? fmtSize(raw) : "—"], ["Ejecuciones", d.executions.length], ["Último inicio", ex ? fmtTime(ex.start) : "—"], ["Duración", durHTML]];
   setHTML($("#stats"), stats.map(([k, v]) => `<div><dt class="lbl">${k}</dt><dd>${v}</dd></div>`).join(""));
 
-  clearInterval(tick); updLive();
-  if (ex && ex.status === "RUNNING") tick = setInterval(updLive, 1000);
+  liveTick();
 }
+/* Un solo intervalo para todos los relojes en vivo (pipeline y evaluaciones) */
+function liveTick() { clearInterval(tick); updLive(); if (document.querySelector("[data-live]")) tick = setInterval(updLive, 1000); }
 
 function renderJobs(d) {
   const m = d.mimic.map((o) => o.key.split("/").pop());
@@ -651,15 +709,63 @@ function renderCuts(d) {
 
 function render(d) { renderJourney(d); renderPipeline(d); renderJobs(d); renderCuts(d); }
 
+/* ---------- evaluación de datasets ---------- */
+const VER = {"Útil": "good", "Potencialmente útil": "ok", "No útil": "bad"};
+const num = (v) => v == null ? "—" : Number(v).toLocaleString("es-PE");
+function evCard(r, isNew) {
+  const head = (right) => `<div class="ev-h"><span class="name" title="${esc(r.archivo)}">${esc(r.archivo)}</span>${right}</div>`;
+  const cls = "ev" + (isNew ? " new" : "");
+  if (r.estado === "procesando")
+    return `<article class="${cls}">${head(`<span class="tag run">evaluando · <span data-live="${esc(r.inicio)}"></span></span>`)}
+      <p class="note" style="margin-top:6px">Perfilando columnas, cruzando con el SIS y comparando el modelo con y sin el dataset.</p></article>`;
+  if (r.estado === "error")
+    return `<article class="${cls}">${head('<span class="tag bad">error</span>')}<p class="note err" style="margin-top:6px">${esc(r.error || "La evaluación falló.")}</p></article>`;
+  const p = r.puntajes || {}, v = (r.vinculo || {}).elegido, s = r.senal || {};
+  const parts = [["Vinculación", p.vinculacion, 30], ["Relevancia", p.relevancia, 15], ["Calidad", p.calidad, 15], ["Señal", p.senal, 40]];
+  const gan = s.evaluada ? (s.ganancia_auc_pr_pct > 0 ? "+" : "") + s.ganancia_auc_pr_pct + " %" : "—";
+  const facts = [["Filas", num(r.filas)], ["Columnas", num(r.columnas_total)], ["Llave", v ? v.nivel : "ninguna"],
+    ["Cobertura SIS", v ? v.cobertura_afiliados_pct + " %" : "—"], ["AUC-PR", s.evaluada ? s.auc_pr_base + " → " + s.auc_pr_con_dataset : "—"], ["Ganancia", gan]];
+  const cols = (r.perfil_columnas || []).map((c) => `<tr><td>${esc(c.nombre)}</td><td>${esc(c.tipo)}</td><td>${c.nulos_pct} % nulos</td><td>${num(c.distintos)}</td></tr>`).join("");
+  const li = (xs) => xs.map((x) => `<li>${esc(x)}</li>`).join("");
+  return `<article class="${cls}">
+    ${head(`<span class="tag ${VER[r.veredicto] || ""}">${esc(r.veredicto)}</span><span class="score">${r.puntaje}<small>/100</small></span>`)}
+    <div class="when">${esc(fmtDate(r.fin))} · corte SIS ${esc(r.corte_sis || "—")}</div>
+    <div class="parts">${parts.map(([k, val, max]) => `<div class="part"><div class="lbl">${k}</div><div class="v">${val ?? 0}<span>/${max}</span></div>
+      <div class="meter"><i style="transform:scaleX(${Math.min(1, (val || 0) / max)})"></i></div></div>`).join("")}</div>
+    <dl class="facts">${facts.map(([k, x]) => `<div><dt class="lbl">${k}</dt><dd title="${esc(x)}">${esc(x)}</dd></div>`).join("")}</dl>
+    <ul class="why">${li(r.razones || [])}</ul>
+    ${(r.recomendaciones || []).length ? `<ul class="recs">${li(r.recomendaciones)}</ul>` : ""}
+    ${cols ? `<details><summary>Perfil de columnas (${(r.perfil_columnas || []).length})</summary><table><tbody>${cols}</tbody></table></details>` : ""}
+  </article>`;
+}
+function renderEvals(e) {
+  if (!e) return;
+  const list = e.informes || [], running = list.filter((r) => r.estado === "procesando").length;
+  const first = seenEvals === null; seenEvals = seenEvals || new Set();
+  /* Entre la subida y el arranque del job aún no hay informe: se muestra un marcador "en cola" */
+  const queued = Math.max(0, (e.en_curso || []).length - running);
+  const ph = Array.from({length: queued}, () => `<article class="ev"><div class="ev-h"><span class="name">Nuevo dataset</span><span class="tag run">en cola</span></div>
+    <p class="note" style="margin-top:6px">Glue está arrancando; el informe aparecerá aquí.</p></article>`).join("");
+  setHTML($("#evals"), ph + list.map((r) => evCard(r, !first && !seenEvals.has(r.id))).join(""));
+  list.forEach((r) => seenEvals.add(r.id));
+  $("#evEmpty").classList.toggle("hidden", list.length + queued > 0);
+  $("#evCount").textContent = running + queued ? running + queued + " en curso" : list.length ? list.length + (list.length === 1 ? " dataset" : " datasets") : "";
+  liveTick();
+}
+const evalActive = () => !!lastEval && ((lastEval.en_curso || []).length > 0 || (lastEval.informes || []).some((r) => r.estado === "procesando"));
+
 function schedule(d) {
-  const active = d.executions.some((e) => e.status === "RUNNING") || Object.values(d.jobs).some((j) => ACTIVE.includes(j.state));
+  const active = d.executions.some((e) => e.status === "RUNNING") || Object.values(d.jobs).some((j) => ACTIVE.includes(j.state)) || evalActive();
   const c = $("#conn"); c.classList.remove("warn"); c.classList.toggle("on", active);
   $("#connTxt").textContent = active ? "en vivo" : "conectado";
   clearTimeout(timer); timer = setTimeout(refresh, active ? 4000 : 15000);
 }
 async function refresh() {
   clearTimeout(timer);
-  try { const d = await api("/status"); last = d; render(d); schedule(d); }
+  try {
+    const [d, e] = await Promise.all([api("/status"), api("/evaluaciones").catch(() => lastEval)]);
+    last = d; render(d); lastEval = e; renderEvals(e); schedule(d);
+  }
   catch (e) {
     if (e.status === 401) return logout();
     const c = $("#conn"); c.classList.remove("on"); c.classList.add("warn"); $("#connTxt").textContent = "reconectando";

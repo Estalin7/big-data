@@ -20,7 +20,12 @@ data "aws_iam_policy_document" "lambda_perms" {
     resources = [
       "${aws_s3_bucket.lake.arn}/raw/sis/afiliados/*",
       "${aws_s3_bucket.lake.arn}/raw/mimic/hosp/*",
+      "${aws_s3_bucket.lake.arn}/raw/explorar/*",
     ]
+  }
+  statement { # lee los informes de evaluación de datasets
+    actions   = ["s3:GetObject"]
+    resources = ["${aws_s3_bucket.lake.arn}/reports/evaluaciones/*"]
   }
   statement {
     actions   = ["s3:ListBucket"]
@@ -28,7 +33,7 @@ data "aws_iam_policy_document" "lambda_perms" {
   }
   statement {
     actions   = ["states:ListExecutions"]
-    resources = [aws_sfn_state_machine.incremental.arn]
+    resources = [aws_sfn_state_machine.incremental.arn, aws_sfn_state_machine.evaluar.arn]
   }
   statement {
     actions   = ["states:GetExecutionHistory", "states:DescribeExecution"]
@@ -79,6 +84,7 @@ resource "aws_lambda_function" "api" {
     variables = {
       BUCKET             = aws_s3_bucket.lake.id
       STATE_MACHINE_ARN  = aws_sfn_state_machine.incremental.arn
+      EVAL_MACHINE_ARN   = aws_sfn_state_machine.evaluar.arn
       ACCESS_CODE_SHA256 = sha256(var.access_code)
       MAX_BYTES          = tostring(var.max_upload_gb * 1024 * 1024 * 1024)
     }
@@ -104,7 +110,7 @@ resource "aws_apigatewayv2_integration" "lambda" {
 }
 
 resource "aws_apigatewayv2_route" "routes" {
-  for_each  = toset(["GET /health", "GET /status", "POST /presign", "POST /jobs"])
+  for_each  = toset(["GET /health", "GET /status", "POST /presign", "POST /jobs", "GET /evaluaciones"])
   api_id    = aws_apigatewayv2_api.api.id
   route_key = each.key
   target    = "integrations/${aws_apigatewayv2_integration.lambda.id}"

@@ -14,7 +14,7 @@ CSV nuevo en s3://…/raw/sis/afiliados/
 | `app/lambda/app.py` | API: URLs de subida firmadas (con validación de nombre y tamaño), estado del pipeline, lanzamiento de jobs permitidos |
 | `infra/bootstrap/` | Se aplica **una vez a mano**: bucket de estado de Terraform, OIDC de GitHub y rol de despliegue |
 | `infra/terraform/` | Todo el stack: S3 (cifrado, sin acceso público), IAM, 4 jobs Glue, scripts, base y tablas Gold, workgroup Athena, EventBridge + Step Functions |
-| `glue/` | Código PySpark de los jobs (se sube a S3 en cada deploy) |
+| `glue/` | Código PySpark de los jobs (se sube a S3 en cada deploy); `05_evaluar_dataset.py` evalúa datasets externos |
 | `athena/kpis_dashboard.sql` | Consultas de los 4 KPIs |
 | `web/dev/mock_server.py` | Servidor local que simula la API y el pipeline para probar el frontend sin AWS (no se despliega) |
 | `../.github/workflows/` (raíz del repo) | `ci.yml` (lint, fmt, validate, plan en PR) · `deploy.yml` (apply en main) · `run-job.yml` (ejecutar jobs a mano) |
@@ -41,6 +41,23 @@ CSV nuevo en s3://…/raw/sis/afiliados/
 4. **Consultas:** Athena, workgroup `sis-diabetes`, base `sis_diabetes_gold` (sin Crawler ni MSCK REPAIR).
 5. **QuickSight** se configura a mano (origen Athena); pega su URL en `DASHBOARD_URL` para tener el botón en el frontend.
 6. Alternativa sin frontend: Actions → *Ejecutar job de Glue*.
+
+## Evaluar cualquier dataset (¿sirve para el problema?)
+Pestaña **Explorar** del frontend: se sube cualquier CSV (también `.csv.gz`, `.txt`), JSON o Parquet a `raw/explorar/` y
+EventBridge lanza `sis-evaluar-dataset` → Glue `05_evaluar_dataset.py`. En unos 5 minutos aparece el informe en el panel
+*Evaluación de datasets*:
+
+| Paso | Qué mide |
+|---|---|
+| Perfil | Filas, columnas, tipo, % de nulos y valores distintos de cada columna (separador y codificación detectados solos) |
+| Relevancia | % de columnas con términos del dominio: clínicos (glucosa, HbA1c, IMC…), territoriales (UBIGEO, pobreza, establecimientos…) y demográficos |
+| Vinculación | Cruce con los afiliados del último corte, de la llave más fina a la más gruesa: `CODIGO_ANONIMIZADO` › `UBIGEO` › distrito › provincia › departamento › edad + sexo |
+| Señal | AUC univariado de cada variable nueva y ganancia de **AUC-PR** de un Random Forest base (mismas variables del job 03) frente a base + dataset, con la misma partición y semilla |
+
+**Puntaje 0-100** = vinculación (30) + relevancia (15) + calidad (15) + señal (40). *Útil* ≥ 65 con ganancia de AUC-PR ≥ 2 %;
+*Potencialmente útil* ≥ 40; si no se puede cruzar con el SIS es *No útil* y el informe dice qué llave agregar.
+Variables que describen el mismo evento (hospitalizaciones del trimestre) o con AUC ≥ 0.95 se excluyen como posible fuga.
+Los archivos de `raw/explorar/` se borran a los 7 días; los informes quedan en `reports/evaluaciones/`.
 
 ## Seguridad del frontend
 - Sitio privado en S3 detrás de CloudFront (HTTPS) con cabeceras de seguridad; el bucket de datos nunca es público.

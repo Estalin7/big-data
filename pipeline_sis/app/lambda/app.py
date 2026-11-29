@@ -1,10 +1,11 @@
 """API del frontend: URLs de subida firmadas, estado del pipeline y lanzamiento de jobs.
-Rutas: GET /health | GET /status | POST /presign | POST /jobs   (cabecera x-access-code)"""
+Rutas: GET /health | GET /status | POST /presign | POST /jobs | GET /evaluaciones   (cabecera x-access-code)"""
 import datetime
 import hashlib
 import hmac
 import json
 import os
+import re
 
 import boto3
 from botocore.config import Config
@@ -12,6 +13,7 @@ from botocore.config import Config
 REGION = os.environ.get("AWS_REGION", "us-east-1")
 BUCKET = os.environ["BUCKET"]
 STATE_MACHINE = os.environ["STATE_MACHINE_ARN"]
+EVAL_MACHINE = os.environ.get("EVAL_MACHINE_ARN", "")
 CODE_SHA256 = os.environ["ACCESS_CODE_SHA256"]
 MAX_BYTES = int(os.environ.get("MAX_BYTES", str(2 * 1024**3)))
 
@@ -23,6 +25,7 @@ glue = boto3.client("glue", region_name=REGION)
 MIMIC_FILES = {"patients.csv.gz", "admissions.csv.gz", "diagnoses_icd.csv.gz"}
 JOBS = {"mimic": "sis-02-metricas-mimic", "train": "sis-03-entrenamiento-rf"}
 STEPS = ["IngestaSilver", "InferenciaGold"]
+LIBRE_EXT = (".csv", ".csv.gz", ".txt", ".tsv", ".json", ".jsonl", ".parquet")
 
 
 class ApiError(Exception):
@@ -55,8 +58,15 @@ def presign(body):
         if name not in MIMIC_FILES:
             raise ApiError(400, "Archivo MIMIC no reconocido. Esperado: " + ", ".join(sorted(MIMIC_FILES)))
         key = f"raw/mimic/hosp/{name}"
+    elif dataset == "libre":
+        ext = next((e for e in sorted(LIBRE_EXT, key=len, reverse=True) if name.endswith(e)), None)
+        if not ext:
+            raise ApiError(400, "Formato no soportado. Usa CSV (.csv, .csv.gz, .txt), JSON o Parquet.")
+        base = re.sub(r"[^a-z0-9]+", "_", name[: -len(ext)]).strip("_")[:60] or "dataset"
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S")
+        key = f"raw/explorar/{stamp}_{base}{ext}"
     else:
-        raise ApiError(400, "dataset debe ser 'sis' o 'mimic'.")
+        raise ApiError(400, "dataset debe ser 'sis', 'mimic' o 'libre'.")
     post = s3.generate_presigned_post(BUCKET, key, Conditions=[["content-length-range", 1, MAX_BYTES]],
                                       ExpiresIn=900)
     return {"url": post["url"], "fields": post["fields"], "key": key, "max_bytes": MAX_BYTES}
@@ -106,6 +116,23 @@ def status():
     }
 
 
+def evaluaciones():
+    """Informes de los últimos datasets evaluados (más reciente primero) y evaluaciones en curso."""
+    objs = s3.list_objects_v2(Bucket=BUCKET, Prefix="reports/evaluaciones/").get("Contents", [])
+    objs = sorted((o for o in objs if o["Key"].endswith(".json")), key=lambda o: o["LastModified"], reverse=True)
+    informes = []
+    for o in objs[:12]:
+        try:
+            informes.append(json.loads(s3.get_object(Bucket=BUCKET, Key=o["Key"])["Body"].read()))
+        except (ValueError, s3.exceptions.NoSuchKey):
+            continue
+    en_curso = []
+    if EVAL_MACHINE:
+        en_curso = [{"name": e["name"], "start": _iso(e["startDate"])} for e in
+                    sfn.list_executions(stateMachineArn=EVAL_MACHINE, statusFilter="RUNNING", maxResults=10)["executions"]]
+    return {"informes": informes, "en_curso": en_curso}
+
+
 def run_job(body):
     job = JOBS.get(body.get("job"))
     if not job:
@@ -131,6 +158,8 @@ def handler(event, _context):
             return reply(200, presign(body))
         if (method, path) == ("POST", "/jobs"):
             return reply(200, run_job(body))
+        if (method, path) == ("GET", "/evaluaciones"):
+            return reply(200, evaluaciones())
         raise ApiError(404, "Ruta no encontrada.")
     except ApiError as e:
         return reply(e.status, {"error": e.message})

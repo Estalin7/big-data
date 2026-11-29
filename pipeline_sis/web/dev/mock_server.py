@@ -1,7 +1,7 @@
 """Servidor local para probar el frontend sin AWS (no se despliega).
 
-Simula la API (GET /status, POST /presign, POST /jobs), la subida a S3 y una
-ejecución de Step Functions (Silver → Gold) que avanza con el tiempo.
+Simula la API (GET /status, POST /presign, POST /jobs, GET /evaluaciones), la subida a S3, una
+ejecución de Step Functions (Silver → Gold) y la evaluación de datasets, que avanzan con el tiempo.
 
     python3 web/dev/mock_server.py          # http://localhost:8765  · código: demo1234
 """
@@ -18,7 +18,33 @@ CODE = os.environ.get("ACCESS_CODE", "demo1234")
 WEB = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SILVER_S, GOLD_S, JOB_S = 7, 9, 8  # duración simulada de cada etapa (s)
 
-state = {"objects": {}, "executions": [], "jobs": {"mimic": None, "train": None}}
+EVAL_S = 12
+state = {"objects": {}, "executions": [], "jobs": {"mimic": None, "train": None}, "evals": []}
+
+
+def eval_view(ev):
+    el = time.time() - ev["start"]
+    base = {"id": ev["id"], "archivo": ev["archivo"], "key": ev["key"], "inicio": iso(ev["start"])}
+    if el < EVAL_S:
+        return {**base, "estado": "procesando"}
+    util = "ubigeo" in ev["archivo"] or "distrit" in ev["archivo"]
+    return {**base, "estado": "completado", "fin": iso(ev["start"] + EVAL_S), "filas": 1874,
+            "columnas_total": 9, "corte_sis": "2023-03-31",
+            "puntaje": 71 if util else 22, "veredicto": "Útil" if util else "No útil",
+            "puntajes": {"vinculacion": 28.9, "relevancia": 9.0, "calidad": 14.2, "senal": 24} if util
+            else {"vinculacion": 0, "relevancia": 3.0, "calidad": 13.5, "senal": 0},
+            "vinculo": {"elegido": {"nivel": "distrito (UBIGEO)", "columnas": ["UBIGEO"],
+                                    "cobertura_afiliados_pct": 96.4} if util else None},
+            "senal": {"evaluada": util, "auc_pr_base": 0.0612, "auc_pr_con_dataset": 0.0641,
+                      "ganancia_auc_pr_pct": 4.74, "importancia_variables_nuevas_pct": 31.2},
+            "razones": ["Se vincula con el SIS por UBIGEO (nivel distrito (UBIGEO)): cubre el 96.4 % de los afiliados del corte 2023-03-31.",
+                        "AUC-PR del modelo: 0.0612 sin el dataset y 0.0641 con él (+4.74 %).",
+                        "Variables más informativas: POBREZA_PCT (AUC 0.58), ALTITUD (AUC 0.55)."] if util
+            else ["No se encontró una columna para cruzarlo con los afiliados del SIS."],
+            "recomendaciones": ["Incorpóralo al modelo: agrega estas variables al job 03 (entrenamiento) y al 04 (inferencia)."]
+            if util else ["Agrega una llave: CODIGO_ANONIMIZADO, UBIGEO, DEPARTAMENTO/PROVINCIA/DISTRITO o EDAD + SEXO."],
+            "perfil_columnas": [{"nombre": "UBIGEO", "tipo": "texto / identificador", "nulos_pct": 0.0, "distintos": 1874},
+                                {"nombre": "POBREZA_PCT", "tipo": "numérica", "nulos_pct": 1.2, "distintos": 1650}]}
 
 
 def iso(t):
@@ -90,6 +116,12 @@ class H(SimpleHTTPRequestHandler):
                 "cuts": keys("raw/sis/afiliados/"), "mimic": keys("raw/mimic/hosp/"),
                 "jobs": {k: job_view(v) for k, v in state["jobs"].items()},
             })
+        if self.path == "/api/evaluaciones":
+            if not self.authed():
+                return
+            evs = sorted(state["evals"], key=lambda e: -e["start"])
+            return self.send_json(200, {"informes": [eval_view(e) for e in evs if time.time() - e["start"] > 3],
+                                        "en_curso": [{"name": e["id"]} for e in evs if time.time() - e["start"] < EVAL_S]})
         return super().do_GET()
 
     def do_POST(self):
@@ -101,6 +133,9 @@ class H(SimpleHTTPRequestHandler):
             state["objects"][key] = {"size": n, "t": time.time()}
             if key.startswith("raw/sis/afiliados/"):
                 state["executions"].append({"name": uuid.uuid4().hex[:12], "start": time.time()})
+            if key.startswith("raw/explorar/"):
+                state["evals"].append({"id": key.split("/")[-1].rsplit(".", 1)[0], "key": key,
+                                       "archivo": key.split("/")[-1], "start": time.time()})
             self.send_response(204)
             self.send_header("access-control-allow-origin", "*")
             self.end_headers()
@@ -113,6 +148,9 @@ class H(SimpleHTTPRequestHandler):
                 if not body.get("fecha_corte"):
                     return self.send_json(400, {"error": "Indica una fecha de corte válida (AAAA-MM-DD)."})
                 key = f"raw/sis/afiliados/sis_afiliados_{body['fecha_corte'].replace('-', '')}.csv"
+            elif body.get("dataset") == "libre":
+                stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+                key = f"raw/explorar/{stamp}_{re.sub(r'[^a-z0-9.]+', '_', body.get('filename', '').lower())}"
             else:
                 key = f"raw/mimic/hosp/{body.get('filename', '').lower()}"
             return self.send_json(200, {"url": f"http://localhost:{PORT}/s3", "fields": {"key": key}, "key": key})

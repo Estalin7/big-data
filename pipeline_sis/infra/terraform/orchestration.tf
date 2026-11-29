@@ -94,13 +94,65 @@ resource "aws_iam_role" "events" {
 resource "aws_iam_role_policy" "events" {
   role = aws_iam_role.events.id
   policy = jsonencode({
-    Version   = "2012-10-17"
-    Statement = [{ Effect = "Allow", Action = "states:StartExecution", Resource = aws_sfn_state_machine.incremental.arn }]
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow",
+      Action   = "states:StartExecution",
+      Resource = [aws_sfn_state_machine.incremental.arn, aws_sfn_state_machine.evaluar.arn]
+    }]
   })
 }
 
 resource "aws_cloudwatch_event_target" "sfn" {
   rule     = aws_cloudwatch_event_rule.nuevo_corte.name
   arn      = aws_sfn_state_machine.incremental.arn
+  role_arn = aws_iam_role.events.arn
+}
+
+# Cualquier archivo en raw/explorar/  ->  EventBridge  ->  Step Functions  ->  Glue 05 (evaluación de utilidad)
+resource "aws_sfn_state_machine" "evaluar" {
+  name     = "sis-evaluar-dataset"
+  role_arn = aws_iam_role.sfn.arn
+
+  definition = jsonencode({
+    Comment = "Perfil, vinculación con el SIS y ganancia predictiva de un dataset externo"
+    StartAt = "EvaluarDataset"
+    States = {
+      EvaluarDataset = {
+        Type     = "Task"
+        Resource = "arn:aws:states:::glue:startJobRun.sync"
+        Parameters = {
+          JobName = aws_glue_job.this["sis-05-evaluar-dataset"].name
+          # La API sanea el nombre ([a-z0-9._-]), así la llave del evento S3 llega sin codificar
+          Arguments = { "--KEY.$" = "$.detail.object.key" }
+        }
+        ResultPath = null
+        Retry = [{
+          ErrorEquals     = ["Glue.ConcurrentRunsExceededException"]
+          IntervalSeconds = 60
+          MaxAttempts     = 10
+          BackoffRate     = 1.5
+        }]
+        End = true
+      }
+    }
+  })
+}
+
+resource "aws_cloudwatch_event_rule" "explorar" {
+  name = "sis-dataset-explorar"
+  event_pattern = jsonencode({
+    source        = ["aws.s3"]
+    "detail-type" = ["Object Created"]
+    detail = {
+      bucket = { name = [aws_s3_bucket.lake.id] }
+      object = { key = [{ prefix = "raw/explorar/" }] }
+    }
+  })
+}
+
+resource "aws_cloudwatch_event_target" "explorar" {
+  rule     = aws_cloudwatch_event_rule.explorar.name
+  arn      = aws_sfn_state_machine.evaluar.arn
   role_arn = aws_iam_role.events.arn
 }
