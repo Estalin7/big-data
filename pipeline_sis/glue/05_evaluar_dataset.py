@@ -41,7 +41,7 @@ s3 = boto3.client("s3")
 ARCHIVO = KEY.split("/")[-1]
 _m = re.search(r"\.([a-z0-9]+)(\.gz)?$", ARCHIVO.lower())
 EXT, GZ = (_m.group(1), bool(_m.group(2))) if _m else ("", False)
-RID = re.sub(r"\.[a-z0-9]+(\.gz)?$", "", ARCHIVO.lower())
+RID = re.sub(r"[^a-z0-9]+", "_", ARCHIVO.lower())    # incluye la extensión: datos.json y datos.xml no se pisan
 REPORT_KEY = f"reports/evaluaciones/{RID}.json"
 TIPO_EXT = {"csv": "estructurado", "tsv": "estructurado", "xlsx": "estructurado", "parquet": "estructurado",
             "json": "semiestructurado", "jsonl": "semiestructurado", "xml": "semiestructurado",
