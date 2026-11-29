@@ -26,6 +26,14 @@ resource "aws_cloudfront_origin_access_control" "web" {
   signing_protocol                  = "sigv4"
 }
 
+# Políticas administradas por AWS, buscadas por nombre para no depender de IDs fijos
+data "aws_cloudfront_cache_policy" "sin_cache" {
+  name = "Managed-CachingDisabled"
+}
+data "aws_cloudfront_response_headers_policy" "seguridad" {
+  name = "Managed-SecurityHeadersPolicy"
+}
+
 resource "aws_cloudfront_distribution" "web" {
   enabled             = true
   default_root_object = "index.html"
@@ -43,8 +51,8 @@ resource "aws_cloudfront_distribution" "web" {
     allowed_methods            = ["GET", "HEAD"]
     cached_methods             = ["GET", "HEAD"]
     compress                   = true
-    cache_policy_id            = "4135ea2d-6df8-48ac-a8e5-1cb3f6c7e0ca" # Managed-CachingDisabled (sin invalidaciones al desplegar)
-    response_headers_policy_id = "67f7725c-6f97-4210-82d7-5512b31e9d03" # Managed-SecurityHeadersPolicy
+    cache_policy_id            = data.aws_cloudfront_cache_policy.sin_cache.id # sin invalidaciones al desplegar
+    response_headers_policy_id = data.aws_cloudfront_response_headers_policy.seguridad.id
   }
 
   restrictions {
