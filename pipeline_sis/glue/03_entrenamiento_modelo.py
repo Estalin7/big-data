@@ -25,6 +25,10 @@ glueContext = GlueContext(SparkContext())
 spark = glueContext.spark_session
 job = Job(glueContext)
 job.init(args["JOB_NAME"], args)
+# Glue fija mapred.output.committer.class a DirectOutputCommitter, que no existe en Glue 4.0;
+# MLlib lo usa al guardar los metadatos del modelo (saveAsTextFile) y falla con ClassNotFound.
+spark.sparkContext._jsc.hadoopConfiguration().set(
+    "mapred.output.committer.class", "org.apache.hadoop.mapred.FileOutputCommitter")
 
 LABEL_COL = "hospitalizado"                       # derivada en el job 01; nunca se usa como feature
 CAT_COLS  = ["grupo_edad", "sexo_norm", "tipo_dm_cod", "DEPARTAMENTO"]
