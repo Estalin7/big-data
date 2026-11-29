@@ -454,7 +454,7 @@ try:
         nn, nd = a[f"nn__{c}"] or 0, a[f"nd__{c}"] or 0
         es_num = t in ("int", "bigint", "double", "float", "decimal", "long", "smallint") or t.startswith("decimal") \
             or (t == "string" and nn > 0 and (a.get(f"num__{c}") or 0) >= 0.95 * nn)
-        if es_num and nd > 2:
+        if es_num and nd >= 2:            # 0/1 también es numérica: agregada por territorio se vuelve una tasa
             tipo = "numérica"
         elif nd <= max(20, 0.001 * n_filas) and nd > 1:
             tipo = "categórica"
