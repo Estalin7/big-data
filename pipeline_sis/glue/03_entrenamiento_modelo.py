@@ -1,5 +1,6 @@
-"""Entrenamiento (manual/periódico). Random Forest con pesos de clase para ambas clases,
-umbral elegido en validación (max F2) y métricas reportadas en test (AUC-PR, recall, precisión).
+"""Entrenamiento (manual/periódico). Compite un Random Forest contra un Gradient Boosting (pesos de clase, todos los
+positivos y 30 % de los negativos); gana el de mejor AUC-PR en validación entre los afiliados con trimestre anterior.
+Umbral elegido en validación (max F2) y métricas en test, para todos y para los que tienen historial.
 
 Variable objetivo (OE03 del informe): hospitalizado = 1 si el afiliado tuvo al menos una atención hospitalaria
 en el trimestre (CANT_ATENCIONES_HOSP > 0). Es el evento de la línea base: 8 185 de 539 286 (1.52 %).
@@ -21,7 +22,7 @@ from awsglue.job import Job
 from pyspark.sql import functions as F
 from pyspark.ml import Pipeline
 from pyspark.ml.feature import StringIndexer, OneHotEncoder, VectorAssembler
-from pyspark.ml.classification import RandomForestClassifier
+from pyspark.ml.classification import GBTClassifier, RandomForestClassifier
 from pyspark.ml.evaluation import BinaryClassificationEvaluator
 from pyspark.ml.functions import vector_to_array
 
@@ -57,15 +58,22 @@ NUM_COLS = NUM_COLS + sis_aportes.HIST_COLS + AP_COLS
 n_cortes = df.select("FECHA_CORTE").distinct().count()
 print(f"Aportes incorporados: {[a['archivo'] for a in aportes]} -> {len(AP_COLS)} variables")
 
-# Split 70/15/15 (entrenamiento / validación para umbral / test final)
-train, val, test = df.randomSplit([0.70, 0.15, 0.15], seed=42)
+CAT_COLS = CAT_COLS + sis_aportes.HIST_CAT
 
-# Pesos de clase calculados SOLO con train: N / (2 * N_clase) para cada clase
+# Split 70/15/15 (entrenamiento / validación para elegir algoritmo y umbral / test final)
+train, val, test = df.randomSplit([0.70, 0.15, 0.15], seed=42)
+val, test = val.cache(), test.cache()
+
+# Entrenamiento con todos los positivos y una muestra de negativos (evento raro: ~1.4 %). Acelera el ajuste sin
+# perder casos; las probabilidades se desplazan, pero el umbral se elige después en validación sin muestrear.
+FRAC_NEG = 0.30
+train = train.sampleBy("label", {1.0: 1.0, 0.0: FRAC_NEG}, seed=42).cache()
 n = train.count()
 n_pos = train.filter("label = 1").count()
 n_neg = n - n_pos
 if n_pos == 0:
     raise ValueError("No hay casos positivos (hospitalizado = 1) en entrenamiento.")
+# Pesos de clase calculados SOLO con train: N / (2 * N_clase) para cada clase
 w_pos, w_neg = n / (2.0 * n_pos), n / (2.0 * n_neg)
 print(f"train={n} positivos={n_pos} ({100.0 * n_pos / n:.2f} %) w_pos={w_pos:.2f} w_neg={w_neg:.3f}")
 train = train.withColumn("peso", F.when(F.col("label") == 1, w_pos).otherwise(w_neg))
@@ -74,23 +82,30 @@ idx = [StringIndexer(inputCol=c, outputCol=f"{c}_idx", handleInvalid="keep") for
 ohe = OneHotEncoder(inputCols=[f"{c}_idx" for c in CAT_COLS],
                     outputCols=[f"{c}_ohe" for c in CAT_COLS], handleInvalid="keep")
 asm = VectorAssembler(inputCols=[f"{c}_ohe" for c in CAT_COLS] + BIN_COLS + NUM_COLS, outputCol="features")
-rf = RandomForestClassifier(labelCol="label", featuresCol="features", weightCol="peso",
-                            numTrees=150, maxDepth=8, seed=42)
-model = Pipeline(stages=idx + [ohe, asm, rf]).fit(train)
+candidatos = {
+    "Random Forest": RandomForestClassifier(labelCol="label", featuresCol="features", weightCol="peso",
+                                            numTrees=200, maxDepth=10, minInstancesPerNode=20,
+                                            featureSubsetStrategy="sqrt", seed=42),
+    "Gradient Boosting": GBTClassifier(labelCol="label", featuresCol="features", weightCol="peso",
+                                       maxIter=80, maxDepth=5, stepSize=0.1, subsamplingRate=0.8,
+                                       minInstancesPerNode=20, seed=42),
+}
+pr = lambda d: BinaryClassificationEvaluator(labelCol="label", rawPredictionCol="p1v",
+                                             metricName="areaUnderPR").evaluate(d)
+con_hist = F.col("hist_disponible") == 1
+modelos = {}
+for nombre, est in candidatos.items():
+    m = Pipeline(stages=idx + [ohe, asm, est]).fit(train)
+    v = m.transform(val).withColumn("p1v", vector_to_array("probability")[1]).select("label", "p1v", "hist_disponible")
+    modelos[nombre] = (m, pr(v), pr(v.filter(con_hist)))
+    print(f"{nombre}: AUC-PR validación={modelos[nombre][1]:.4f}  con historial={modelos[nombre][2]:.4f}")
+# Gana el de mejor AUC-PR en los afiliados con historial: así serán los cortes nuevos que entren al pipeline
+ALGORITMO = max(modelos, key=lambda k: modelos[k][2])
+model = modelos[ALGORITMO][0]
+print("Algoritmo elegido:", ALGORITMO)
 
 def con_prob(d):
     return model.transform(d).withColumn("p1", vector_to_array("probability")[1])
-
-# Umbral que maximiza F2 (prioriza recall sin destruir precisión) en validación
-vp = con_prob(val).select("label", "p1").cache()
-grid = [round(x * 0.05, 2) for x in range(1, 20)]
-aggs = []
-for t in grid:
-    k = str(t).replace(".", "_")
-    aggs += [F.sum(F.when((F.col("p1") >= t) & (F.col("label") == 1), 1).otherwise(0)).alias(f"tp_{k}"),
-             F.sum(F.when((F.col("p1") >= t) & (F.col("label") == 0), 1).otherwise(0)).alias(f"fp_{k}"),
-             F.sum(F.when((F.col("p1") < t) & (F.col("label") == 1), 1).otherwise(0)).alias(f"fn_{k}")]
-r = vp.agg(*aggs).first().asDict()
 
 def prf(tp, fp, fn, beta=2.0):
     p = tp / (tp + fp) if tp + fp else 0.0
@@ -98,24 +113,57 @@ def prf(tp, fp, fn, beta=2.0):
     f = (1 + beta**2) * p * rc / (beta**2 * p + rc) if p + rc else 0.0
     return p, rc, f
 
+# Umbral que maximiza F2 (prioriza recall sin destruir precisión) en validación, con los afiliados con historial
+vp = con_prob(val).filter(con_hist).select("label", "p1").cache()
+if vp.filter("label = 1").count() < 100:          # aún no hay dos trimestres seguidos: toda la validación
+    vp = con_prob(val).select("label", "p1").cache()
+grid = sorted({round(x * 0.01, 2) for x in range(1, 100)})
+aggs = []
+for t in grid:
+    k = str(t).replace(".", "_")
+    aggs += [F.sum(F.when((F.col("p1") >= t) & (F.col("label") == 1), 1).otherwise(0)).alias(f"tp_{k}"),
+             F.sum(F.when((F.col("p1") >= t) & (F.col("label") == 0), 1).otherwise(0)).alias(f"fp_{k}"),
+             F.sum(F.when((F.col("p1") < t) & (F.col("label") == 1), 1).otherwise(0)).alias(f"fn_{k}")]
+r = vp.agg(*aggs).first().asDict()
 best_t = max(grid, key=lambda t: prf(*[r[f"{m}_{str(t).replace('.', '_')}"] for m in ("tp", "fp", "fn")])[2])
 
-# Métricas finales en TEST
+# Métricas finales en TEST: todos los afiliados y solo los que tienen trimestre anterior
 tp_df = con_prob(test).cache()
-ev = lambda m: BinaryClassificationEvaluator(labelCol="label", rawPredictionCol="rawPrediction",
-                                             metricName=m).evaluate(tp_df)
-pred = F.when(F.col("p1") >= best_t, 1).otherwise(0)
-row = tp_df.agg(
-    F.sum(F.when((pred == 1) & (F.col("label") == 1), 1).otherwise(0)).alias("tp"),
-    F.sum(F.when((pred == 1) & (F.col("label") == 0), 1).otherwise(0)).alias("fp"),
-    F.sum(F.when((pred == 0) & (F.col("label") == 1), 1).otherwise(0)).alias("fn"),
-    F.sum(F.when((pred == 0) & (F.col("label") == 0), 1).otherwise(0)).alias("tn")).first()
-p, rc, f2 = prf(row.tp, row.fp, row.fn)
-metrics = {"modelo": MODEL_VERSION, "etiqueta": LABEL_COL, "umbral_alto": best_t, "umbral_medio": round(best_t / 2, 3),
-           "tasa_positivos_train": n_pos / n, "w_pos": w_pos, "w_neg": w_neg,
-           "auc_roc": ev("areaUnderROC"), "auc_pr": ev("areaUnderPR"),
-           "precision": p, "recall": rc, "f2": f2, "tp": row.tp, "fp": row.fp, "fn": row.fn, "tn": row.tn}
+
+def evaluar(d):
+    ev = lambda m: BinaryClassificationEvaluator(labelCol="label", rawPredictionCol="rawPrediction",
+                                                 metricName=m).evaluate(d)
+    pred = F.when(F.col("p1") >= best_t, 1).otherwise(0)
+    row = d.agg(
+        F.sum(F.when((pred == 1) & (F.col("label") == 1), 1).otherwise(0)).alias("tp"),
+        F.sum(F.when((pred == 1) & (F.col("label") == 0), 1).otherwise(0)).alias("fp"),
+        F.sum(F.when((pred == 0) & (F.col("label") == 1), 1).otherwise(0)).alias("fn"),
+        F.sum(F.when((pred == 0) & (F.col("label") == 0), 1).otherwise(0)).alias("tn")).first()
+    p, rc, f2 = prf(row.tp, row.fp, row.fn)
+    # Lift del 5 % con mayor riesgo: % de hospitalizados que capta / 5 % (azar = 1)
+    corte5 = d.approxQuantile("p1", [0.95], 0.001)[0]
+    tot = max(row.tp + row.fn, 1)
+    lift5 = d.filter((F.col("p1") >= corte5) & (F.col("label") == 1)).count() / tot / 0.05
+    return {"auc_roc": ev("areaUnderROC"), "auc_pr": ev("areaUnderPR"), "precision": p, "recall": rc, "f2": f2,
+            "lift_top5": lift5, "tp": row.tp, "fp": row.fp, "fn": row.fn, "tn": row.tn}
+
+m_all = evaluar(tp_df)
+th = tp_df.filter(con_hist)
+m_hist = evaluar(th) if th.filter("label = 1").count() > 0 else {k: float("nan") for k in m_all}
+p, rc, f2 = m_all["precision"], m_all["recall"], m_all["f2"]
+metrics = {"modelo": MODEL_VERSION, "algoritmo": ALGORITMO, "etiqueta": LABEL_COL, "umbral_alto": best_t,
+           "umbral_medio": round(best_t / 2, 3), "tasa_positivos_train": n_pos / n, "w_pos": w_pos, "w_neg": w_neg,
+           **m_all, **{f"{k}_historial": v for k, v in m_hist.items()},
+           **{f"auc_pr_val_{k.split()[0].lower()}": v[2] for k, v in modelos.items()}}
 print(json.dumps(metrics, indent=2))
+# Importancia de variables del modelo elegido (en el log, para el informe)
+try:
+    attrs = tp_df.schema["features"].metadata["ml_attr"]["attrs"]
+    nombres = [a["name"] for a in sorted(sum(attrs.values(), []), key=lambda a: a["idx"])]
+    imp = sorted(zip(nombres, model.stages[-1].featureImportances.toArray()), key=lambda x: -x[1])[:15]
+    print("Importancia:", [(k, round(float(v), 4)) for k, v in imp])
+except Exception as e:                          # solo informativo
+    print("Sin importancias:", e)
 
 model.write().overwrite().save(MODEL_PATH)
 (spark.createDataFrame([tuple(metrics.values())], list(metrics.keys()))
@@ -130,7 +178,8 @@ hist = {"fecha_entrenamiento": ahora.strftime("%Y-%m-%d %H:%M:%S"), "modelo": MO
         "aportes": "historial trimestral" + "".join(" + " + a["archivo"] for a in aportes),
         "n_variables": len(CAT_COLS) + len(BIN_COLS) + len(NUM_COLS), "cortes": n_cortes,
         "auc_pr": float(metrics["auc_pr"]), "auc_roc": float(metrics["auc_roc"]), "recall": float(rc),
-        "precision": float(p), "f2": float(f2), "umbral_alto": float(best_t)}
+        "precision": float(p), "f2": float(f2), "umbral_alto": float(best_t), "algoritmo": ALGORITMO,
+        **{f"{k}_historial": float(m_hist[k]) for k in ("auc_pr", "recall", "precision", "lift_top5")}}
 (spark.createDataFrame([hist]).select(*hist.keys())
  .coalesce(1).write.mode("append").parquet(f"s3://{B}/gold/historial_modelo/"))
 job.commit()

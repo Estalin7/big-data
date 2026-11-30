@@ -143,6 +143,11 @@ locals {
         { name = "precision", type = "double" },
         { name = "f2", type = "double" },
         { name = "umbral_alto", type = "double" },
+        { name = "algoritmo", type = "string" },
+        { name = "auc_pr_historial", type = "double" },
+        { name = "recall_historial", type = "double" },
+        { name = "precision_historial", type = "double" },
+        { name = "lift_top5_historial", type = "double" },
       ]
     }
   }

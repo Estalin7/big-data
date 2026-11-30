@@ -8,7 +8,7 @@ locals {
     "sis-01-ingesta-silver" = { script = "01_ingesta_sis_silver.py", bookmark = "job-bookmark-enable", clase = "STANDARD", modulos = "" }
     "sis-02-metricas-mimic" = { script = "02_metricas_mimic.py", bookmark = "job-bookmark-disable", clase = "FLEX", modulos = "" }
     # STANDARD: ahora también lo lanza Step Functions al incorporar un dataset útil (FLEX puede tardar en arrancar)
-    "sis-03-entrenamiento-rf" = { script = "03_entrenamiento_modelo.py", bookmark = "job-bookmark-disable", clase = "STANDARD", modulos = "", timeout = 40 }
+    "sis-03-entrenamiento-rf" = { script = "03_entrenamiento_modelo.py", bookmark = "job-bookmark-disable", clase = "STANDARD", modulos = "", timeout = 60, workers = 4 }
     "sis-04-inferencia-gold"  = { script = "04_inferencia_gold.py", bookmark = "job-bookmark-disable", clase = "STANDARD", modulos = "" }
     # Evalúa si cualquier dato subido a raw/explorar/ (estructurado, semiestructurado o no estructurado) aporta
     # al problema. pypdf y openpyxl leen PDF y Excel; Glue los instala al arrancar (~30 s).
@@ -32,7 +32,7 @@ resource "aws_glue_job" "this" {
   role_arn          = aws_iam_role.glue.arn
   glue_version      = "4.0"
   worker_type       = "G.1X"
-  number_of_workers = 2
+  number_of_workers = lookup(each.value, "workers", 2) # el entrenamiento compara dos algoritmos: 4
   execution_class   = each.value.clase
   timeout           = lookup(each.value, "timeout", 20) # minutos: corta una corrida colgada antes de que cueste
 

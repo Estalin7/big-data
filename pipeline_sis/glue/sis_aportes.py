@@ -73,25 +73,41 @@ def aplicar(spark, bucket, df, aportes):
     return df.fillna(-1.0, subset=cols), cols
 
 
-# ---------- Historial del afiliado: uso de servicios en el trimestre anterior ----------
-# No es fuga: describe el corte ANTERIOR, que ya se conoce cuando se predice el trimestre actual. Solo cuenta si el
-# corte anterior es el trimestre previo (<= 120 días); si no hay (primer corte o un salto de años), queda en -1.
+# ---------- Variables del afiliado para el modelo (jobs 03, 04 y 05) ----------
+# Historial: lo que pasó en el corte ANTERIOR del mismo afiliado, que ya se conoce cuando se predice el trimestre
+# actual (no es fuga). Solo cuenta si ese corte es el trimestre previo (<= 120 días); si no, -1 / SIN_HISTORIAL.
+# Además: años desde el primer diagnóstico (al inicio del trimestre) y número de comorbilidades.
 HIST_COLS = ["hist_disponible", "hist_hospitalizado", "hist_atenciones", "hist_atenciones_hosp", "hist_dias_hosp",
-             "hist_valor_neto_log1p"]
+             "hist_valor_neto_log1p", "hist_valor_hosp_log1p", "hist_fuera_distrito",
+             "anios_desde_dx", "n_comorbilidades"]
+HIST_CAT = ["hist_nivel_ult_ate"]
 MAX_DIAS_HIST = 120
 
 
 def historial(silver):
-    """Agrega HIST_COLS a la tabla Silver completa (todos los cortes). Filtra el corte después de llamarla."""
+    """Agrega HIST_COLS y HIST_CAT a la tabla Silver completa (todos los cortes). Filtra el corte después."""
     w = Window.partitionBy("CODIGO_ANONIMIZADO").orderBy("FECHA_CORTE")
     fecha = F.col("FECHA_CORTE").cast("date")
     previo = F.lag(fecha).over(w)
     ok = F.datediff(fecha, previo) <= MAX_DIAS_HIST
     lag = lambda c: F.when(ok, F.lag(c).over(w))
+    log1p = lambda c: F.log1p(F.coalesce(F.col(c).cast("double"), F.lit(0.0)))
+    fuera = (F.col("UBIGEO_ULT_ATE").isNotNull() & (F.col("UBIGEO_ULT_ATE") != F.col("UBIGEO"))).cast("double")
+    # El diagnóstico se mide al inicio del trimestre (corte - 3 meses): uno posterior no se conocería aún -> 0
+    inicio = F.add_months(fecha, -3)
+    dx = F.col("FECHA_PRIMER_DX").cast("date")
+    anios = F.when(dx.isNull(), -1.0).otherwise(F.greatest(F.lit(0.0), F.datediff(inicio, dx) / 365.25))
+    com = sum(F.coalesce(F.col(c).cast("double"), F.lit(0.0))
+              for c in ("con_hipertension", "con_obesidad", "con_salud_mental"))
     df = (silver.withColumn("hist_disponible", F.coalesce(ok, F.lit(False)).cast("double"))
           .withColumn("hist_hospitalizado", lag(F.col("hospitalizado").cast("double")))
           .withColumn("hist_atenciones", lag(F.col("CANT_ATENCIONES").cast("double")))
           .withColumn("hist_atenciones_hosp", lag(F.col("CANT_ATENCIONES_HOSP").cast("double")))
           .withColumn("hist_dias_hosp", lag(F.col("DIAS_HOSP").cast("double")))
-          .withColumn("hist_valor_neto_log1p", lag(F.log1p(F.coalesce(F.col("VALOR_NETO").cast("double"), F.lit(0.0))))))
-    return df.fillna(-1.0, subset=HIST_COLS[1:])
+          .withColumn("hist_valor_neto_log1p", lag(log1p("VALOR_NETO")))
+          .withColumn("hist_valor_hosp_log1p", lag(log1p("VALOR_NETO_HOSP")))
+          .withColumn("hist_fuera_distrito", lag(fuera))
+          .withColumn("hist_nivel_ult_ate", lag(F.coalesce(F.col("NIVEL_ULT_ATE").cast("string"), F.lit("SIN_DATO"))))
+          .withColumn("anios_desde_dx", F.round(anios, 2))
+          .withColumn("n_comorbilidades", com))
+    return df.fillna(-1.0, subset=HIST_COLS[1:]).fillna("SIN_HISTORIAL", subset=HIST_CAT)

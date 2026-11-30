@@ -59,7 +59,7 @@ MAX_DRIVER_MB = 300                     # XML, Excel y documentos se leen en el 
 MAX_COLS, MAX_NUM_FEATS, MAX_CAT_FEATS, MUESTRA = 150, 30, 10, 150_000
 
 # Variables del modelo actual (job 03) y columnas que describen la atención del MISMO trimestre (fuga)
-CAT_BASE = ["grupo_edad", "sexo_norm", "tipo_dm_cod", "DEPARTAMENTO"]
+CAT_BASE = ["grupo_edad", "sexo_norm", "tipo_dm_cod", "DEPARTAMENTO"] + sis_aportes.HIST_CAT
 BIN_BASE = ["con_hipertension", "con_obesidad", "con_salud_mental"]
 NUM_BASE = ["EDAD"] + sis_aportes.HIST_COLS          # mismas variables que el modelo del job 03
 FUGA = {"CANT_ATENCIONES_HOSP", "DIAS_HOSP", "VALOR_NETO_HOSP", "CANT_ATENCIONES", "VALOR_NETO",
