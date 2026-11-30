@@ -26,7 +26,8 @@ MIMIC_FILES = {"patients.csv.gz", "admissions.csv.gz", "diagnoses_icd.csv.gz"}
 JOBS = {"mimic": "sis-02-metricas-mimic", "train": "sis-03-entrenamiento-rf"}
 # Estados de cada flujo de Step Functions, en orden: Silver, Gold, QuickSight
 STEPS = {"sis": ["IngestaSilver", "InferenciaGold", "ActualizarQuickSight"],
-         "explorar": ["TransformarSilver", "EvaluarAporteGold", "ActualizarQuickSight"]}
+         "explorar": ["TransformarSilver", "EvaluarAporteGold", "ReentrenarModelo", "RecalcularRiesgo",
+                      "ActualizarQuickSight"]}
 # estructurados · semiestructurados · no estructurados (el job 05 elige la transformación por extensión)
 LIBRE_EXT = (".csv", ".csv.gz", ".tsv", ".xlsx", ".parquet",
              ".json", ".json.gz", ".jsonl", ".jsonl.gz", ".xml",
@@ -86,6 +87,7 @@ def _steps_for(execution, names):
     entered = {e["stateEnteredEventDetails"]["name"] for e in events if e["type"] == "TaskStateEntered"}
     exited = {e["stateExitedEventDetails"]["name"] for e in events if e["type"] == "TaskStateExited"}
     failed = execution["status"] in ("FAILED", "TIMED_OUT", "ABORTED")
+    ok = execution["status"] == "SUCCEEDED"
     out = []
     for s in names:
         if s in exited:
@@ -93,7 +95,7 @@ def _steps_for(execution, names):
         elif s in entered:
             st = "failed" if failed else "running"
         else:
-            st = "pending"
+            st = "skipped" if ok else "pending"      # rama no tomada (p. ej. no se reentrena si no es útil)
         out.append({"name": s, "status": st})
     return out
 

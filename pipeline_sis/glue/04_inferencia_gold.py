@@ -3,8 +3,13 @@
 
 Integración SIS–MIMIC (3.3 del informe): LEFT JOIN por perfil (grupo_edad, sexo_norm) contra las métricas MIMIC
 con soporte >= 30 pacientes. Sin perfil equivalente => tasa_reingreso_30d_ref = NULL y sin_ref_mimic = 1
-(no se imputa ningún valor)."""
+(no se imputa ningún valor).
+
+Si el modelo se entrenó con datasets externos (models/<versión>/aportes.json), se unen las mismas variables antes
+de predecir. Con --REPROCESAR si recalcula todos los cortes (lo usa Step Functions tras reentrenar)."""
 import sys
+import boto3
+import sis_aportes
 from awsglue.utils import getResolvedOptions
 from pyspark.context import SparkContext
 from awsglue.context import GlueContext
@@ -14,6 +19,7 @@ from pyspark.ml import PipelineModel
 from pyspark.ml.functions import vector_to_array
 
 opt = ["FECHA_CORTE"] if "--FECHA_CORTE" in sys.argv else []
+opt += ["REPROCESAR"] if "--REPROCESAR" in sys.argv else []
 args = getResolvedOptions(sys.argv, ["JOB_NAME", "BUCKET"] + opt)
 B = args["BUCKET"]
 glueContext = GlueContext(SparkContext())
@@ -32,7 +38,9 @@ FACT = f"s3://{B}/gold/fact_riesgo_afiliados/"
 silver_all = spark.read.parquet(SILVER)          # FECHA_CORTE se infiere como columna de partición (date)
 
 # 1) Cortes pendientes = en Silver pero no en Gold (o el indicado por parámetro)
-if opt:
+if args.get("REPROCESAR") == "si":             # modelo nuevo: todos los cortes
+    pendientes = [str(r.d) for r in silver_all.select(F.col("FECHA_CORTE").cast("date").alias("d")).distinct().collect()]
+elif "FECHA_CORTE" in args:
     pendientes = [args["FECHA_CORTE"]]
 else:
     en_silver = silver_all.select(F.col("FECHA_CORTE").cast("date").alias("d")).distinct()
@@ -53,7 +61,11 @@ nuevo = silver_all.filter(F.col("FECHA_CORTE").cast("string").isin(pendientes))
 for c in BIN_COLS + ["EDAD"]:
     nuevo = nuevo.withColumn(c, F.col(c).cast("double"))
 
-# 2) Inferencia con el modelo y umbrales guardados
+# 2) Inferencia con el modelo y umbrales guardados (más las variables de los aportes con que se entrenó)
+aportes = sis_aportes.leer_registro(boto3.client("s3"), B, key=f"models/{MODEL_VERSION}/aportes.json")
+nuevo, _ = sis_aportes.aplicar(spark, B, nuevo, aportes)
+etiqueta = MODEL_VERSION + (f" + {len(aportes)} aporte(s)" if aportes else "")
+print("Aportes en el modelo:", [a["archivo"] for a in aportes])
 model = PipelineModel.load(f"s3://{B}/models/{MODEL_VERSION}/pipeline/")
 um = spark.read.json(f"s3://{B}/models/{MODEL_VERSION}/metricas/").select("umbral_alto", "umbral_medio").first()
 scored = (model.transform(nuevo)
@@ -73,7 +85,7 @@ scored = (scored.join(F.broadcast(mimic.select(*PERFIL_KEYS, "perfil_id",
 # 4) Fact: sobrescribe solo las particiones procesadas (dynamic overwrite)
 fact = (scored
         .withColumn("territorio_id", F.xxhash64(*[F.col(c).cast("string") for c in TERR_COLS]))
-        .withColumn("modelo_version", F.lit(MODEL_VERSION))
+        .withColumn("modelo_version", F.lit(etiqueta))
         .withColumn("fecha_proceso", F.current_timestamp())
         .select("CODIGO_ANONIMIZADO", "territorio_id", "perfil_id", "grupo_edad", "sexo_norm", "tipo_dm_cod",
                 *BIN_COLS, "hospitalizado", "prob_riesgo", "nivel_riesgo",

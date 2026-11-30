@@ -17,7 +17,10 @@ Evaluación (igual para todos):
      CODIGO_ANONIMIZADO > UBIGEO > distrito > provincia > departamento > edad + sexo.
   4) Señal predictiva: AUC univariado de cada variable nueva y ganancia de AUC-PR de un Random Forest
      base (mismas variables que el job 03) frente a base + variables nuevas, con la misma partición y semilla.
-  5) Puntaje 0-100, veredicto y recomendaciones -> reports/evaluaciones/<id>.json (frontend) y Gold (dashboard)."""
+  5) Puntaje 0-100, veredicto y recomendaciones -> reports/evaluaciones/<id>.json (frontend) y Gold (dashboard).
+  6) Si es «Útil», sus variables se guardan en aportes/<id>/ y se registran en config/aportes.json; Step Functions
+     reentrena el modelo (job 03) y recalcula el riesgo de todos los cortes (job 04). La base de comparación
+     ya incluye los aportes anteriores: un dataset que repite información ya incorporada no suma."""
 import sys, json, re, io, zlib, gzip, html, shutil, zipfile, unicodedata, datetime, collections
 import boto3
 from awsglue.utils import getResolvedOptions
@@ -29,6 +32,8 @@ from pyspark.ml import Pipeline
 from pyspark.ml.feature import StringIndexer, OneHotEncoder, VectorAssembler
 from pyspark.ml.classification import RandomForestClassifier
 from pyspark.ml.evaluation import BinaryClassificationEvaluator
+
+import sis_aportes                      # datasets ya incorporados al modelo (--extra-py-files)
 
 args = getResolvedOptions(sys.argv, ["JOB_NAME", "BUCKET", "KEY"])
 B, KEY = args["BUCKET"], args["KEY"]
@@ -460,6 +465,9 @@ try:
         formato, tipo_dato, info_texto = rep.get("formato") or {}, rep.get("tipo_dato"), rep.get("texto")
 
     # ---------- 3. Etapa Gold: perfil, vinculación, señal y veredicto sobre la tabla Silver ----------
+    previos = [a for a in sis_aportes.leer_registro(s3, B) if a["id"] != RID]
+    base, AP_COLS = sis_aportes.aplicar(spark, B, base, previos)
+    rep["aportes_previos"] = [a["archivo"] for a in previos]
     df = spark.read.parquet(f"s3://{B}/{SILVER_KEY}").cache()
     n_filas = df.count()
     rep["filas"] = n_filas
@@ -513,30 +521,32 @@ try:
     col_dep, col_prov, col_dist = primera("DEPARTAMENT", "REGION"), primera("PROVINCI"), primera("DISTRIT")
     col_edad, col_sexo = primera("EDAD"), primera("SEXO", "GENERO")
 
-    candidatos = []                                       # (nivel, columnas, expr nueva, columna base)
+    # (nivel, columnas del dataset, llave del dataset, columnas de llave del SIS que se concatenan con "|")
+    candidatos = []
     if col_cod:
-        candidatos.append(("individual (código anonimizado)", [col_cod], F.upper(F.trim(F.col(col_cod))), "k_codigo"))
+        candidatos.append(("individual (código anonimizado)", [col_cod], F.upper(F.trim(F.col(col_cod))), ["k_codigo"]))
     if col_ubi:
-        candidatos.append(("distrito (UBIGEO)", [col_ubi], norm_ubigeo(F.col(col_ubi)), "k_ubigeo"))
+        candidatos.append(("distrito (UBIGEO)", [col_ubi], norm_ubigeo(F.col(col_ubi)), ["k_ubigeo"]))
     if col_dist:
         cols = [c for c in (col_dep, col_prov, col_dist) if c]
         partes = {col_dep: "k_dep", col_prov: "k_prov", col_dist: "k_dist"}
         candidatos.append(("distrito (nombre)", cols, F.concat_ws("|", *[norm_texto(F.col(c)) for c in cols]),
-                           F.concat_ws("|", *[F.col(partes[c]) for c in cols])))
+                           [partes[c] for c in cols]))
     if col_prov:
         cols = [c for c in (col_dep, col_prov) if c]
         partes = {col_dep: "k_dep", col_prov: "k_prov"}
         candidatos.append(("provincia", cols, F.concat_ws("|", *[norm_texto(F.col(c)) for c in cols]),
-                           F.concat_ws("|", *[F.col(partes[c]) for c in cols])))
+                           [partes[c] for c in cols]))
     if col_dep:
-        candidatos.append(("departamento", [col_dep], norm_texto(F.col(col_dep)), "k_dep"))
+        candidatos.append(("departamento", [col_dep], norm_texto(F.col(col_dep)), ["k_dep"]))
     if col_edad and col_sexo:
         candidatos.append(("perfil (edad + sexo)", [col_edad, col_sexo],
-                           F.concat_ws("|", grupo_edad(F.col(col_edad)), norm_sexo(F.col(col_sexo))), "k_perfil"))
+                           F.concat_ws("|", grupo_edad(F.col(col_edad)), norm_sexo(F.col(col_sexo))), ["k_perfil"]))
+    llave_base = lambda partes: F.concat_ws("|", *[F.col(p) for p in partes])   # igual que sis_aportes.aplicar
 
     intentos, elegido = [], None
-    for nivel, cols, expr_n, expr_b in candidatos:
-        kb = F.col(expr_b) if isinstance(expr_b, str) else expr_b
+    for nivel, cols, expr_n, partes_b in candidatos:
+        kb = llave_base(partes_b)
         llaves_n = df.select(expr_n.alias("K")).dropna().filter(F.col("K") != "").distinct()
         cubiertos = base.select(kb.alias("K")).join(llaves_n, "K", "left_semi").count()
         en_sis = llaves_n.join(base.select(kb.alias("K")).distinct(), "K", "left_semi").count()
@@ -545,11 +555,11 @@ try:
               "llaves_reconocidas_pct": round(100 * en_sis / total_n, 1) if total_n else 0.0}
         intentos.append(it)
         if elegido is None and cubiertos / n_base >= 0.2:
-            elegido = (it, expr_n, kb)
+            elegido = (it, expr_n, kb, partes_b)
     if elegido is None and intentos and max(i["cobertura_afiliados_pct"] for i in intentos) > 0:
         mejor = max(range(len(intentos)), key=lambda i: intentos[i]["cobertura_afiliados_pct"])
-        _, _, en, eb = candidatos[mejor]
-        elegido = (intentos[mejor], en, F.col(eb) if isinstance(eb, str) else eb)
+        _, _, en, pb = candidatos[mejor]
+        elegido = (intentos[mejor], en, llave_base(pb), pb)
     rep["vinculo"] = {"elegido": elegido[0] if elegido else None, "intentos": intentos}
 
     # ---------- 5. Señal predictiva ----------
@@ -562,7 +572,7 @@ try:
     feats_cat = [c for c in categoricas if c not in llave_cols and c not in FUGA][:MAX_CAT_FEATS] if individual else []
 
     if elegido and (feats_num or feats_cat):
-        it, expr_n, kb = elegido
+        it, expr_n, kb, partes_b = elegido
         aggs_n = [F.avg(F.regexp_replace(F.col(c).cast("string"), ",", ".").cast("double")).alias(f"nx_{c}")
                   for c in feats_num]
         aggs_c = [F.first(F.col(c), ignorenulls=True).alias(f"nx_{c}") for c in feats_cat]
@@ -614,8 +624,10 @@ try:
             ev = BinaryClassificationEvaluator(labelCol="label", rawPredictionCol="rawPrediction")
             return fit, pred, ev.setMetricName("areaUnderPR").evaluate(pred), ev.setMetricName("areaUnderROC").evaluate(pred)
 
-        _, _, pr_base, roc_base = modelo(CAT_BASE, BIN_BASE + NUM_BASE)
-        fit_n, pred_n, pr_new, roc_new = modelo(CAT_BASE + nx_cat, BIN_BASE + NUM_BASE + nx_num + ["nx__vinculado"])
+        # Base = el modelo actual (variables del job 03 + aportes ya incorporados); nuevo = base + este dataset
+        _, _, pr_base, roc_base = modelo(CAT_BASE, BIN_BASE + NUM_BASE + AP_COLS)
+        fit_n, pred_n, pr_new, roc_new = modelo(CAT_BASE + nx_cat,
+                                                BIN_BASE + NUM_BASE + AP_COLS + nx_num + ["nx__vinculado"])
 
         # Parte de la importancia del bosque que viene de las variables nuevas
         attrs = pred_n.schema["features"].metadata.get("ml_attr", {}).get("attrs", {})
@@ -689,8 +701,12 @@ try:
         recs.append(f"Completitud baja ({completitud:.0f} %): revisa columnas con muchos vacíos.")
     if elegido and cob < 0.5:
         recs.append("La cobertura es baja: una llave más fina (UBIGEO o código) haría la evaluación más confiable.")
+    if previos and senal["evaluada"]:
+        razones.append(f"Se comparó contra el modelo que ya incluye {len(previos)} dataset(s) incorporado(s): "
+                       "solo cuenta lo que este agrega de nuevo.")
     if veredicto == "Útil":
-        recs.append("Incorpóralo al modelo: agrega estas variables al job 03 (entrenamiento) y al 04 (inferencia).")
+        recs.append("Se incorpora al modelo: se reentrena con sus variables y se recalcula el riesgo de todos los "
+                    "cortes; el dashboard se actualiza al terminar.")
     elif elegido and senal["evaluada"] and p_sen == 0:
         recs.append("Se cruza bien con el SIS pero no mejora la predicción (ganancia < 1 %, AUC ≈ 0.5): "
                     "sus variables no se relacionan con la hospitalización.")
@@ -700,8 +716,19 @@ try:
     rep.update({"estado": "completado", "fin": ahora(), "puntaje": puntaje, "veredicto": veredicto,
                 "puntajes": {"vinculacion": p_vin, "relevancia": p_rel, "calidad": p_cal, "senal": p_sen},
                 "razones": razones, "recomendaciones": recs})
+    # ---------- 7. Incorporación al modelo (solo si es Útil) ----------
+    incorporar = veredicto == "Útil"
+    if incorporar:
+        nuevas.select("K", *nx_num).write.mode("overwrite").parquet(f"s3://{B}/aportes/{RID}/")
+        sis_aportes.guardar_registro(s3, B, previos + [{
+            "id": RID, "archivo": ARCHIVO, "nivel": it["nivel"], "partes": partes_b, "variables": nx_num,
+            "ganancia_auc_pr_pct": senal["ganancia_auc_pr_pct"], "fecha": rep["fin"]}])
+    rep["incorporado"] = incorporar
     escribir_gold(rep)                                                            # capa Gold -> dashboard
     guardar(rep)
+    # Step Functions lee esta decisión para reentrenar o no (la llave del evento S3 es lo único que conoce)
+    s3.put_object(Bucket=B, Key=f"reports/decisiones/{KEY}.json", ContentType="application/json",
+                  Body=json.dumps({"id": RID, "veredicto": veredicto, "incorporar": incorporar}).encode())
     print(json.dumps({k: rep[k] for k in ("archivo", "puntaje", "veredicto", "razones")}, ensure_ascii=False, indent=2))
 except FinEtapa:
     print(f"Etapa Silver lista: s3://{B}/{SILVER_KEY}")

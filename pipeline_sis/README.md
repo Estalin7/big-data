@@ -73,6 +73,14 @@ aporta. Prueba de control: un índice aleatorio por UBIGEO da *No útil*; una ta
 Variables que describen el mismo evento (hospitalizaciones del trimestre) o con AUC ≥ 0.95 se excluyen como posible fuga.
 Los archivos de `raw/explorar/` se borran a los 7 días; los informes quedan en `reports/evaluaciones/`.
 
+**Si es *Útil*, se incorpora al modelo solo.** El job 05 guarda sus variables agregadas por llave en
+`aportes/<id>/` y lo anota en `config/aportes.json`; Step Functions sigue con `ReentrenarModelo` (job 03 con las
+variables base + todos los aportes) → `RecalcularRiesgo` (job 04 con `--REPROCESAR si`, todos los cortes) →
+`ActualizarQuickSight`. Así cambian los gráficos de riesgo del dashboard, y cada entrenamiento deja una fila en
+`gold/historial_modelo/` (tabla `historial_modelo`: AUC-PR, recall, aportes usados) para ver cómo mejora el modelo.
+Los datasets siguientes se comparan contra el modelo ya enriquecido: si repiten información incorporada, no suman.
+Para quitar un aporte: bórralo de `config/aportes.json` y ejecuta el entrenamiento y luego el job 04 con `--REPROCESAR si`.
+
 ## Seguridad del frontend
 - Sitio privado en S3 detrás de CloudFront (HTTPS) con cabeceras de seguridad; el bucket de datos nunca es público.
 - La API exige el código de acceso (se guarda solo su hash SHA-256 en la Lambda) y tiene límite de peticiones.

@@ -18,6 +18,10 @@ data "aws_iam_policy_document" "sfn_perms" {
     actions   = ["lambda:InvokeFunction"]
     resources = [aws_lambda_function.quicksight_refresh.arn]
   }
+  statement {
+    actions   = ["s3:GetObject"]
+    resources = ["${aws_s3_bucket.lake.arn}/reports/decisiones/*"]
+  }
 }
 
 # Paso final de ambos flujos: recarga los datasets SPICE de QuickSight para que el dashboard vea los datos nuevos
@@ -147,7 +151,7 @@ resource "aws_sfn_state_machine" "evaluar" {
   role_arn = aws_iam_role.sfn.arn
 
   definition = jsonencode({
-    Comment = "Dato nuevo: Bronze -> Silver (transformación y limpieza) -> Gold (aporte) -> QuickSight"
+    Comment = "Dato nuevo: Bronze -> Silver (limpieza) -> Gold (aporte) -> [si es útil: reentrenar + recalcular] -> QuickSight"
     StartAt = "TransformarSilver"
     States = {
       TransformarSilver = {
@@ -168,6 +172,43 @@ resource "aws_sfn_state_machine" "evaluar" {
         Parameters = {
           JobName   = aws_glue_job.this["sis-05-evaluar-dataset"].name
           Arguments = { "--KEY.$" = "$.detail.object.key", "--ETAPA" = "gold" }
+        }
+        ResultPath = null
+        Retry      = local.reintento_glue
+        Next       = "LeerDecision"
+      }
+      # El job 05 deja reports/decisiones/<llave>.json con {"incorporar": true|false}
+      LeerDecision = {
+        Type     = "Task"
+        Resource = "arn:aws:states:::aws-sdk:s3:getObject"
+        Parameters = {
+          Bucket  = aws_s3_bucket.lake.id
+          "Key.$" = "States.Format('reports/decisiones/{}.json', $.detail.object.key)"
+        }
+        ResultSelector = { "d.$" = "States.StringToJson($.Body)" }
+        ResultPath     = "$.decision"
+        Next           = "IncorporarAlModelo"
+      }
+      IncorporarAlModelo = {
+        Type    = "Choice"
+        Choices = [{ Variable = "$.decision.d.incorporar", BooleanEquals = true, Next = "ReentrenarModelo" }]
+        Default = "ActualizarQuickSight"
+      }
+      # Solo si el dataset es «Útil»: el modelo aprende sus variables y se recalcula el riesgo de todos los cortes
+      ReentrenarModelo = {
+        Type       = "Task"
+        Resource   = "arn:aws:states:::glue:startJobRun.sync"
+        Parameters = { JobName = aws_glue_job.this["sis-03-entrenamiento-rf"].name }
+        ResultPath = null
+        Retry      = local.reintento_glue
+        Next       = "RecalcularRiesgo"
+      }
+      RecalcularRiesgo = {
+        Type     = "Task"
+        Resource = "arn:aws:states:::glue:startJobRun.sync"
+        Parameters = {
+          JobName   = aws_glue_job.this["sis-04-inferencia-gold"].name
+          Arguments = { "--REPROCESAR" = "si" }
         }
         ResultPath = null
         Retry      = local.reintento_glue

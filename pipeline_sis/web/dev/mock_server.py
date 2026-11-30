@@ -31,7 +31,7 @@ def eval_view(ev):
     ext = ev["archivo"].lower().rsplit(".", 1)[-1]
     tipo = ("semiestructurado" if ext in ("json", "jsonl", "xml") else
             "no estructurado" if ext in ("pdf", "docx", "txt", "md", "html", "htm", "png", "jpg", "jpeg") else "estructurado")
-    extra = {"tipo_dato": tipo, "capas": {"bronze": ev["key"], "silver": f"silver/explorar/{ev['id']}/",
+    extra = {"tipo_dato": tipo, "incorporado": util, "capas": {"bronze": ev["key"], "silver": f"silver/explorar/{ev['id']}/",
                                           "gold": f"gold/eval_datasets/{ev['id']}.parquet"}}
     if tipo == "no estructurado":
         extra["texto"] = {"palabras": 4210, "parrafos": 96, "parrafos_clinicos": 41, "territorios_mencionados": 0,
@@ -66,10 +66,12 @@ def exec_view(e):
             "start": iso(e["start"]), "stop": iso(e["start"] + SILVER_S + GOLD_S + 2) if done else None}
 
 
-def steps_view(e, s1=SILVER_S, s2=GOLD_S, names=("IngestaSilver", "InferenciaGold", "ActualizarQuickSight"), s3=2):
+def steps_view(e, durs=(SILVER_S, GOLD_S, 2), names=("IngestaSilver", "InferenciaGold", "ActualizarQuickSight")):
+    """Duración 0 = rama no tomada (se marca 'skipped' cuando el flujo la pasa)."""
     el, out, t = time.time() - e["start"], [], 0
-    for name, dur in zip(names, (s1, s2, s3)):
-        st = "done" if el >= t + dur else "running" if el >= t else "pending"
+    for name, dur in zip(names, durs):
+        st = ("skipped" if dur == 0 and el >= t else "done" if el >= t + dur
+              else "running" if el >= t else "pending")
         out.append({"name": name, "status": st})
         t += dur
     return out
@@ -84,10 +86,13 @@ def flujos_view():
         f["sis"] = {"tipo": "sis", "status": v["status"], "start": v["start"], "stop": v["stop"], "steps": steps_view(e)}
     if state["evals"]:
         e = max(state["evals"], key=lambda x: x["start"])
-        done = time.time() - e["start"] >= EVAL_S
+        util = "ubigeo" in e["archivo"] or "distrit" in e["archivo"]
+        durs = (4, 4, 4, 4, 2) if util else (5, 5, 0, 0, 2)
+        done = time.time() - e["start"] >= sum(durs)
         f["explorar"] = {"tipo": "explorar", "archivo": e["archivo"], "status": "SUCCEEDED" if done else "RUNNING",
-                         "start": iso(e["start"]), "stop": iso(e["start"] + EVAL_S) if done else None,
-                         "steps": steps_view(e, 5, 5, ("TransformarSilver", "EvaluarAporteGold", "ActualizarQuickSight"))}
+                         "start": iso(e["start"]), "stop": iso(e["start"] + sum(durs)) if done else None,
+                         "steps": steps_view(e, durs, ("TransformarSilver", "EvaluarAporteGold", "ReentrenarModelo",
+                                                       "RecalcularRiesgo", "ActualizarQuickSight"))}
     return f
 
 

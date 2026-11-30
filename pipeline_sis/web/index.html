@@ -131,7 +131,7 @@ ol,ul{list-style:none}
 }
 
 /* ═════════════ Pipeline: stepper horizontal ═════════════ */
-.flow{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));padding:18px 16px 16px}
+.flow{display:grid;grid-template-columns:repeat(var(--n,4),minmax(0,1fr));padding:18px 16px 16px}
 .node{min-width:0}
 .rail{display:flex;align-items:center;height:10px;margin-bottom:12px}
 .dot{position:relative;width:10px;height:10px;border-radius:50%;flex:none;border:1.5px solid var(--line-2);background:var(--panel);transition:background-color 200ms ease,border-color 200ms ease}
@@ -143,6 +143,10 @@ ol,ul{list-style:none}
 .node.running .dot{background:var(--accent);border-color:var(--accent)}
 .node.running .dot::after{content:"";position:absolute;inset:-5px;border-radius:50%;border:1px solid var(--accent);opacity:0;animation:halo 1.6s var(--ease-out) infinite}
 .node.failed .dot{background:var(--danger);border-color:var(--danger)}
+/* Rama no tomada (el dataset no es útil y no se reentrena): el flujo sigue, el nodo queda atenuado */
+.node.skipped .dot{border-style:dashed}
+.node.skipped .line i{transform:scaleX(1);opacity:.45}
+.node.skipped .nm{color:var(--fg-3)}
 @keyframes halo{0%{opacity:.7;transform:scale(.6)}100%{opacity:0;transform:scale(1.3)}}
 .node .nm{font-size:13.5px;font-weight:600;letter-spacing:-.01em}
 .node .tech{font:12px/1.4 var(--mono);color:var(--fg-3);margin-top:1px}
@@ -426,19 +430,20 @@ td:last-child{text-align:right}
   <div id="viewExp" class="stack hidden" role="tabpanel">
     <section class="panel" aria-labelledby="pipeHX">
       <div class="ph"><h2 id="pipeHX">Pipeline · dataset nuevo</h2><span id="pipeTagX"></span></div>
-      <ol class="flow" id="stepsX"></ol>
+      <ol class="flow" id="stepsX" style="--n:5"></ol>
       <dl class="stats" id="statsX"></dl>
     </section>
 
     <div class="grid">
       <div id="slotExp"></div>
       <section class="panel" aria-labelledby="howH">
-        <div class="ph"><h2 id="howH">Qué pasa con tu archivo</h2><span class="lbl">~10 min</span></div>
+        <div class="ph"><h2 id="howH">Qué pasa con tu archivo</h2><span class="lbl">6–20 min</span></div>
         <ol class="how">
           <li><span class="lbl">Bronze</span><span>Se guarda tal cual en <b>raw/explorar/</b>.</span></li>
           <li><span class="lbl">Silver</span><span>Se convierte en tabla y se limpia: separador y codificación en CSV, JSON y XML aplanados, texto de PDF/Word/imágenes convertido en <b>menciones por territorio</b>. Vacíos a nulos, duplicados fuera.</span></li>
           <li><span class="lbl">Gold</span><span>Se cruza con los afiliados del último corte y se entrena el modelo <b>con y sin</b> el dataset. Puntaje 0-100: vinculación 30 · relevancia 15 · calidad 15 · señal 40.</span></li>
-          <li><span class="lbl">QuickSight</span><span>Se recarga el dashboard: el dataset aparece en la hoja <b>Aporte de nuevos datos</b> con su veredicto.</span></li>
+          <li><span class="lbl">Modelo</span><span>Si es <b>Útil</b>, el modelo se reentrena con sus variables y se recalcula el riesgo de todos los afiliados.</span></li>
+          <li><span class="lbl">QuickSight</span><span>Se recarga el dashboard: el dataset aparece en <b>Aporte de nuevos datos</b> y, si se incorporó, cambian los gráficos de riesgo.</span></li>
         </ol>
       </section>
     </div>
@@ -567,7 +572,7 @@ document.querySelectorAll("#seg button").forEach((b) => b.onclick = () => setMod
 
 /* ---------- vistas: el panel de carga se mueve a la vista activa ---------- */
 const SUB = {sis: "Cada corte se suma a los anteriores, sin reprocesar.",
-  exp: "Cualquier dato nuevo recorre Bronze → Silver → Gold → QuickSight y recibe un veredicto."};
+  exp: "Cualquier dato nuevo recorre Bronze → Silver → Gold y recibe un veredicto; si es útil, entra al modelo y cambia el dashboard."};
 let view = "sis", sisMode = "sis";
 function setView(v) {
   if (busy && v !== view) { toast("Espera a que termine la subida", true); return; }
@@ -717,14 +722,22 @@ function renderJourney(d) {
 /* Un panel Pipeline por vista: el último corte del SIS y el último dataset de Explorar */
 const FLUJO = {
   sis: {ids: ["#steps", "#stats", "#pipeTag"], tech: ["s3 · raw/sis", "glue · bookmarks", "mllib · parquet", "recarga spice"]},
-  explorar: {ids: ["#stepsX", "#statsX", "#pipeTagX"], tech: ["s3 · raw/explorar", "glue · transformar y limpiar", "glue · aporte auc-pr", "recarga spice"]},
+  explorar: {ids: ["#stepsX", "#statsX", "#pipeTagX"], tech: ["s3 · raw/explorar", "glue · transformar y limpiar", "glue · aporte auc-pr", "reentrena si es útil", "recarga spice"]},
 };
 const sinFecha = (a) => (a || "").replace(/^\d{8}T\d{6}_/, "");
 function renderFlow(tipo, ex, stats) {
   const f = FLUJO[tipo], st = ex ? ex.steps.map((s) => s.status) : [];
-  const nodes = [["Bronze", f.tech[0], ex ? "done" : "pending"], ["Silver", f.tech[1], st[0] || "pending"],
-    ["Gold", f.tech[2], st[1] || "pending"], ["QuickSight", f.tech[3], st[2] || "pending"]];
-  const stTxt = (x) => x === "done" ? "ok" : x === "failed" ? "error" : x === "running" ? `<span data-live="${esc(ex.start)}"></span>` : "—";
+  /* Modelo = reentrenar + recalcular riesgo: un solo nodo con el estado de ambos pasos */
+  const junto = (a, b) => [a, b].includes("failed") ? "failed" : [a, b].includes("running") ? "running"
+    : a === "done" && b === "done" ? "done" : a === "skipped" && b === "skipped" ? "skipped" : a === "done" ? "running" : "pending";
+  const nodes = tipo === "sis"
+    ? [["Bronze", f.tech[0], ex ? "done" : "pending"], ["Silver", f.tech[1], st[0] || "pending"],
+       ["Gold", f.tech[2], st[1] || "pending"], ["QuickSight", f.tech[3], st[2] || "pending"]]
+    : [["Bronze", f.tech[0], ex ? "done" : "pending"], ["Silver", f.tech[1], st[0] || "pending"],
+       ["Gold", f.tech[2], st[1] || "pending"], ["Modelo", f.tech[3], junto(st[2] || "pending", st[3] || "pending")],
+       ["QuickSight", f.tech[4], st[4] || "pending"]];
+  const stTxt = (x) => x === "done" ? "ok" : x === "failed" ? "error" : x === "skipped" ? "no aplica"
+    : x === "running" ? `<span data-live="${esc(ex.start)}"></span>` : "—";
   setHTML($(f.ids[0]), nodes.map(([nm, tech, x]) => `<li class="node ${x}">
     <div class="rail"><span class="dot"></span><span class="line"><i></i></span></div>
     <div class="nm">${nm}</div><div class="tech">${tech}</div><div class="st">${stTxt(x)}</div></li>`).join(""));
@@ -794,7 +807,7 @@ function evCard(r, isNew) {
   const cols = (r.perfil_columnas || []).map((c) => `<tr><td>${esc(c.nombre)}</td><td>${esc(c.tipo)}</td><td>${c.nulos_pct} % nulos</td><td>${num(c.distintos)}</td></tr>`).join("");
   const li = (xs) => xs.map((x) => `<li>${esc(x)}</li>`).join("");
   return `<article class="${cls}">
-    ${head(`<span class="tag ${VER[r.veredicto] || ""}">${esc(r.veredicto)}</span><span class="score">${r.puntaje}<small>/100</small></span>`)}
+    ${head(`${r.incorporado ? '<span class="tag good">en el modelo</span>' : ""}<span class="tag ${VER[r.veredicto] || ""}">${esc(r.veredicto)}</span><span class="score">${r.puntaje}<small>/100</small></span>`)}
     <div class="when">${r.tipo_dato ? `<span class="tag">${esc(r.tipo_dato)}</span> ` : ""}${esc(fmtDate(r.fin))} · corte SIS ${esc(r.corte_sis || "—")}</div>
     ${r.capas ? `<div class="when">raw → silver/explorar → gold/eval_datasets${r.texto ? ` · texto: ${num(r.texto.palabras)} palabras, ${num(r.texto.territorios_mencionados)} territorios` : ""}</div>` : ""}
     <div class="parts">${parts.map(([k, val, max]) => `<div class="part"><div class="lbl">${k}</div><div class="v">${val ?? 0}<span>/${max}</span></div>

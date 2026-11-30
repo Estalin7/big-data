@@ -6,8 +6,14 @@ en el trimestre (CANT_ATENCIONES_HOSP > 0). Es el evento de la línea base: 8 18
 Fuga de información: CANT_ATENCIONES_HOSP, DIAS_HOSP, VALOR_NETO_HOSP, CANT_ATENCIONES, VALOR_NETO y
 NIVEL_ULT_ATE describen la atención del MISMO trimestre (incluida la hospitalización), por eso no son predictores.
 Modelo base del informe (4.2): regresión logística. Este Random Forest es el candidato a modelo definitivo (4.3).
-El umbral se aplica manualmente sobre P(clase 1)."""
-import sys, json
+El umbral se aplica manualmente sobre P(clase 1).
+
+Datasets externos: además de las variables base, entrena con los aportes registrados en config/aportes.json (los
+que el job 05 declaró «Útil»), guarda esa lista junto al modelo para que el job 04 aplique exactamente la misma,
+y agrega una fila a gold/historial_modelo/ para ver en el dashboard cómo cambia el modelo con cada aporte."""
+import sys, json, datetime
+import boto3
+import sis_aportes
 from awsglue.utils import getResolvedOptions
 from pyspark.context import SparkContext
 from awsglue.context import GlueContext
@@ -42,6 +48,13 @@ df = (spark.read.parquet(f"s3://{B}/silver/sis/afiliados_limpio/")
       .dropna(subset=["label"] + CAT_COLS + BIN_COLS + NUM_COLS))
 for c in BIN_COLS + NUM_COLS:
     df = df.withColumn(c, F.col(c).cast("double"))
+
+s3 = boto3.client("s3")
+aportes = sis_aportes.leer_registro(s3, B)
+df, AP_COLS = sis_aportes.aplicar(spark, B, df, aportes)
+NUM_COLS = NUM_COLS + AP_COLS
+n_cortes = df.select("FECHA_CORTE").distinct().count()
+print(f"Aportes incorporados: {[a['archivo'] for a in aportes]} -> {len(AP_COLS)} variables")
 
 # Split 70/15/15 (entrenamiento / validación para umbral / test final)
 train, val, test = df.randomSplit([0.70, 0.15, 0.15], seed=42)
@@ -106,4 +119,16 @@ print(json.dumps(metrics, indent=2))
 model.write().overwrite().save(MODEL_PATH)
 (spark.createDataFrame([tuple(metrics.values())], list(metrics.keys()))
  .coalesce(1).write.mode("overwrite").json(f"s3://{B}/models/{MODEL_VERSION}/metricas/"))
+# Lista de aportes con la que se entrenó: el job 04 la usa para armar las mismas variables
+sis_aportes.guardar_registro(s3, B, aportes, key=f"models/{MODEL_VERSION}/aportes.json")
+
+# Historial (Gold): una fila por entrenamiento para el gráfico «evolución del modelo»
+ahora = datetime.datetime.now(datetime.timezone.utc)
+hist = {"fecha_entrenamiento": ahora.strftime("%Y-%m-%d %H:%M:%S"), "modelo": MODEL_VERSION,
+        "n_aportes": len(aportes), "aportes": ", ".join(a["archivo"] for a in aportes) or "ninguno (solo SIS)",
+        "n_variables": len(CAT_COLS) + len(BIN_COLS) + len(NUM_COLS), "cortes": n_cortes,
+        "auc_pr": float(metrics["auc_pr"]), "auc_roc": float(metrics["auc_roc"]), "recall": float(rc),
+        "precision": float(p), "f2": float(f2), "umbral_alto": float(best_t)}
+(spark.createDataFrame([hist]).select(*hist.keys())
+ .coalesce(1).write.mode("append").parquet(f"s3://{B}/gold/historial_modelo/"))
 job.commit()

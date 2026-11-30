@@ -107,6 +107,24 @@ locals {
         { name = "fuga", type = "bigint" },
       ]
     }
+    # Una fila por entrenamiento del modelo (job 03): cómo cambian las métricas con cada dataset incorporado
+    historial_modelo = {
+      partitioned = false
+      columns = [
+        { name = "fecha_entrenamiento", type = "string" },
+        { name = "modelo", type = "string" },
+        { name = "n_aportes", type = "bigint" },
+        { name = "aportes", type = "string" },
+        { name = "n_variables", type = "bigint" },
+        { name = "cortes", type = "bigint" },
+        { name = "auc_pr", type = "double" },
+        { name = "auc_roc", type = "double" },
+        { name = "recall", type = "double" },
+        { name = "precision", type = "double" },
+        { name = "f2", type = "double" },
+        { name = "umbral_alto", type = "double" },
+      ]
+    }
   }
 
   projection = {

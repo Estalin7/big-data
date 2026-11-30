@@ -5,9 +5,10 @@ locals {
   # entrenamiento) usan FLEX (~34 % más barato, puede tardar unos minutos en arrancar); Silver y Gold quedan
   # en STANDARD porque los dispara el pipeline y la demo los muestra en vivo.
   jobs = {
-    "sis-01-ingesta-silver"   = { script = "01_ingesta_sis_silver.py", bookmark = "job-bookmark-enable", clase = "STANDARD", modulos = "" }
-    "sis-02-metricas-mimic"   = { script = "02_metricas_mimic.py", bookmark = "job-bookmark-disable", clase = "FLEX", modulos = "" }
-    "sis-03-entrenamiento-rf" = { script = "03_entrenamiento_modelo.py", bookmark = "job-bookmark-disable", clase = "FLEX", modulos = "" }
+    "sis-01-ingesta-silver" = { script = "01_ingesta_sis_silver.py", bookmark = "job-bookmark-enable", clase = "STANDARD", modulos = "" }
+    "sis-02-metricas-mimic" = { script = "02_metricas_mimic.py", bookmark = "job-bookmark-disable", clase = "FLEX", modulos = "" }
+    # STANDARD: ahora también lo lanza Step Functions al incorporar un dataset útil (FLEX puede tardar en arrancar)
+    "sis-03-entrenamiento-rf" = { script = "03_entrenamiento_modelo.py", bookmark = "job-bookmark-disable", clase = "STANDARD", modulos = "", timeout = 40 }
     "sis-04-inferencia-gold"  = { script = "04_inferencia_gold.py", bookmark = "job-bookmark-disable", clase = "STANDARD", modulos = "" }
     # Evalúa si cualquier dato subido a raw/explorar/ (estructurado, semiestructurado o no estructurado) aporta
     # al problema. pypdf y openpyxl leen PDF y Excel; Glue los instala al arrancar (~30 s).
@@ -33,7 +34,7 @@ resource "aws_glue_job" "this" {
   worker_type       = "G.1X"
   number_of_workers = 2
   execution_class   = each.value.clase
-  timeout           = 20 # minutos: corta cualquier corrida colgada antes de que cueste
+  timeout           = lookup(each.value, "timeout", 20) # minutos: corta una corrida colgada antes de que cueste
 
   command {
     name            = "glueetl"
@@ -45,6 +46,8 @@ resource "aws_glue_job" "this" {
     "--BUCKET"              = aws_s3_bucket.lake.id
     "--job-bookmark-option" = each.value.bookmark
     "--TempDir"             = "s3://${aws_s3_bucket.lake.id}/tmp/"
+    # Módulo común de los datasets incorporados al modelo (jobs 03, 04 y 05)
+    "--extra-py-files" = "s3://${aws_s3_bucket.lake.id}/scripts/sis_aportes.py"
     # Sin métricas personalizadas de CloudWatch (se cobran por métrica); los logs del job bastan
     "--enable-metrics"      = "false"
     "--enable-job-insights" = "false"
