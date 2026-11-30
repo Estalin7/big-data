@@ -55,7 +55,8 @@ for c in BIN_COLS + NUM_COLS:
 s3 = boto3.client("s3")
 aportes = sis_aportes.leer_registro(s3, B)
 df, AP_COLS = sis_aportes.aplicar(spark, B, df, aportes)
-NUM_COLS = NUM_COLS + sis_aportes.HIST_COLS + AP_COLS
+df = sis_aportes.clinicas(spark, B, df)        # historia clínica de los 12 meses previos (prestaciones SIS)
+NUM_COLS = NUM_COLS + sis_aportes.HIST_COLS + sis_aportes.CLIN_COLS + AP_COLS
 n_cortes = df.select("FECHA_CORTE").distinct().count()
 print(f"Aportes incorporados: {[a['archivo'] for a in aportes]} -> {len(AP_COLS)} variables")
 

@@ -59,6 +59,7 @@ print("Cortes a procesar:", pendientes)
 
 # El historial se calcula sobre todos los cortes (necesita el anterior) y luego se filtran los pendientes
 nuevo = sis_aportes.historial(silver_all).filter(F.col("FECHA_CORTE").cast("string").isin(pendientes))
+nuevo = sis_aportes.clinicas(spark, B, nuevo)   # historia clínica de los 12 meses previos (prestaciones SIS)
 for c in BIN_COLS + ["EDAD"]:
     nuevo = nuevo.withColumn(c, F.col(c).cast("double"))
 

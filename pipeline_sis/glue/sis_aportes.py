@@ -156,3 +156,42 @@ def evaluables(df):
     diabetes DURANTE el trimestre (~9 % se hospitaliza, frente a ~1 %) muchas veces lo recibe en la misma
     hospitalización: al inicio del trimestre no estaba en el padrón y no se le puede predecir. Usarlo sería fuga."""
     return df.filter(F.col("dx_en_trimestre") == 0)
+
+
+# ---------- Historia clínica: prestaciones de los 12 meses anteriores al trimestre (job 06) ----------
+# gold/prestaciones_mes tiene una fila por afiliado y mes. Para cada corte se suman los 12 meses que terminan en el
+# último mes ANTES del trimestre que se predice. Sin atenciones -> 0 (dato real: no se atendió); si la ventana no
+# está cubierta por los semestres cargados -> -1 y clin_disponible = 0.
+MARCAS_CLIN = ["renal", "pie_vascular", "cardio", "cerebro", "descompensacion", "infeccion"]
+CLIN_COLS = (["clin_disponible", "clin_atenciones", "clin_meses_con_atencion", "clin_emergencias", "clin_hosp",
+              "clin_dias_hosp", "clin_referidos"] + [f"clin_{m}" for m in MARCAS_CLIN])
+
+
+def clinicas(spark, bucket, df):
+    """Agrega CLIN_COLS a df (afiliados con FECHA_CORTE). Si aún no se cargaron prestaciones, todo queda en -1."""
+    fecha = F.col("FECHA_CORTE").cast("date")
+    try:
+        mes = spark.read.parquet(f"s3://{bucket}/gold/prestaciones_mes/")
+    except Exception:                                   # fuente no cargada todavía
+        df = df.withColumn("clin_disponible", F.lit(0.0))
+        for c in CLIN_COLS[1:]:
+            df = df.withColumn(c, F.lit(-1.0))
+        return df
+    lo, hi = mes.agg(F.min("mes"), F.max("mes")).first()
+    cortes = (df.select(fecha.alias("_c")).distinct()
+              .withColumn("_fin", F.trunc(F.add_months("_c", -3), "month"))      # último mes antes del trimestre
+              .withColumn("_ini", F.add_months("_fin", -11))
+              .withColumn("_ok", ((F.col("_ini") >= F.lit(lo)) & (F.col("_fin") <= F.lit(hi))).cast("double")))
+    agg = (mes.join(F.broadcast(cortes), (mes.mes >= cortes._ini) & (mes.mes <= cortes._fin))
+           .groupBy("_c", "CODIGO_ANONIMIZADO")
+           .agg(F.sum("atenciones").alias("clin_atenciones"), F.count(F.lit(1)).alias("clin_meses_con_atencion"),
+                F.sum("emergencias").alias("clin_emergencias"), F.sum("hosp").alias("clin_hosp"),
+                F.sum("dias_hosp").alias("clin_dias_hosp"), F.sum("referidos").alias("clin_referidos"),
+                *[F.max(m).alias(f"clin_{m}") for m in MARCAS_CLIN]))
+    df = (df.withColumn("_c", fecha).join(F.broadcast(cortes.select("_c", "_ok")), "_c", "left")
+          .join(agg, ["_c", "CODIGO_ANONIMIZADO"], "left")
+          .withColumn("clin_disponible", F.coalesce(F.col("_ok"), F.lit(0.0))))
+    for c in CLIN_COLS[1:]:
+        df = df.withColumn(c, F.when(F.col("clin_disponible") == 1, F.coalesce(F.col(c).cast("double"), F.lit(0.0)))
+                           .otherwise(F.lit(-1.0)))
+    return df.drop("_c", "_ok")

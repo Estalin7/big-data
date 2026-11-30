@@ -130,6 +130,25 @@ locals {
         { name = "fuga", type = "bigint" },
       ]
     }
+    # Historia clínica (job 06): una fila por afiliado y mes con atenciones del SIS
+    prestaciones_mes = {
+      partitioned = false
+      columns = [
+        { name = "codigo_anonimizado", type = "string" },
+        { name = "mes", type = "date" },
+        { name = "atenciones", type = "bigint" },
+        { name = "emergencias", type = "bigint" },
+        { name = "hosp", type = "bigint" },
+        { name = "dias_hosp", type = "bigint" },
+        { name = "referidos", type = "bigint" },
+        { name = "renal", type = "int" },
+        { name = "pie_vascular", type = "int" },
+        { name = "cardio", type = "int" },
+        { name = "cerebro", type = "int" },
+        { name = "descompensacion", type = "int" },
+        { name = "infeccion", type = "int" },
+      ]
+    }
     # Una fila por entrenamiento del modelo (job 03): cómo cambian las métricas con cada dataset incorporado
     historial_modelo = {
       partitioned = false

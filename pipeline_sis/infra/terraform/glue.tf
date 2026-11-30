@@ -10,6 +10,9 @@ locals {
     # STANDARD: ahora también lo lanza Step Functions al incorporar un dataset útil (FLEX puede tardar en arrancar)
     "sis-03-entrenamiento-rf" = { script = "03_entrenamiento_modelo.py", bookmark = "job-bookmark-disable", clase = "STANDARD", modulos = "", timeout = 90, workers = 6 }
     "sis-04-inferencia-gold"  = { script = "04_inferencia_gold.py", bookmark = "job-bookmark-disable", clase = "STANDARD", modulos = "", timeout = 45, workers = 4 }
+    # Prestaciones del SIS (diagnósticos CIE-10 por atención): historia clínica para el modelo. Se lanza a mano al
+    # cargar semestres nuevos en raw/sis/prestaciones/ (~25 M de atenciones en 8 semestres).
+    "sis-06-prestaciones" = { script = "06_prestaciones_silver_gold.py", bookmark = "job-bookmark-disable", clase = "STANDARD", modulos = "", timeout = 60, workers = 6 }
     # Evalúa si cualquier dato subido a raw/explorar/ (estructurado, semiestructurado o no estructurado) aporta
     # al problema. pypdf y openpyxl leen PDF y Excel; Glue los instala al arrancar (~30 s).
     "sis-05-evaluar-dataset" = { script = "05_evaluar_dataset.py", bookmark = "job-bookmark-disable", clase = "STANDARD",

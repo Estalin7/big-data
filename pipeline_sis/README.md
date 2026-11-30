@@ -120,6 +120,15 @@ Actions no destruye nada por sí solo. Para borrar todo: `cd infra/terraform && 
 - Historial del afiliado (`hist_*`, `sis_aportes.historial`): atenciones, hospitalización, días y gasto del **corte anterior**, solo si es el trimestre previo (≤ 120 días); sin él, `-1` y `hist_disponible = 0`. También `anios_desde_dx` (al inicio del trimestre), `n_comorbilidades`, gasto hospitalario y nivel de la última atención previos. Población del modelo: afiliados ya diagnosticados al inicio del trimestre. Los diagnosticados **durante** el trimestre (~37 mil por corte) se hospitalizan ~9 % frente a ~1 %: muchos reciben el diagnóstico en la misma hospitalización, así que usarlos sería fuga. Quedan con `nivel_riesgo = "Nuevo diagnóstico"` y se reportan aparte en `kpi_valor` (`nuevos_dx`, `tasa_hosp_nuevos_dx_pct`). Lo usan los jobs 03, 04 y 05; el 03 compara Random Forest y Gradient Boosting y reporta las métricas también solo para afiliados con historial (`*_historial` en `historial_modelo`). Haberse hospitalizado el trimestre anterior multiplica ~12 veces el riesgo (11.1 % frente a 0.9 %, sep → dic 2025).
 - Perfil SIS–MIMIC: `grupo_edad` (`<18`, `18-44`, `45-64`, `65+`) + `sexo_norm` (`M`/`F`). Solo perfiles MIMIC con ≥30 pacientes; el resto queda `sin_ref_mimic = 1` (los menores de 18).
 
+## Prestaciones del SIS (historia clínica)
+Fuente oficial «Prestaciones de salud asociadas a los asegurados con Diabetes Mellitus [SIS]» (datosabiertos.gob.pe,
+ODC-BY), semestral desde 2022-S1. Se une al padrón por `CODIGO_ANONIMIZADO` (97,7 % de coincidencia en 2024-S2).
+Carga: descomprimir cada semestre y subir en gzip las tramas PREST y DX a
+`raw/sis/prestaciones/prest/` y `raw/sis/prestaciones/dx/`; luego `aws glue start-job-run --job-name sis-06-prestaciones`.
+El job escribe `silver/sis/prestaciones/` y `gold/prestaciones_mes/`, y `sis_aportes.clinicas` arma para cada corte
+los 12 meses previos al trimestre (`clin_*`: emergencias, hospitalizaciones, enfermedad renal, pie diabético,
+cardiopatía, ACV, descompensación, infecciones).
+
 ## Supuestos a verificar
 - La región de la API/Lambda es la misma del bucket (variable `region`).
 - Un CSV por corte: la partición Silver se sobrescribe por corte.

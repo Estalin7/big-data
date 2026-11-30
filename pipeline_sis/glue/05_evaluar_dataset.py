@@ -61,7 +61,7 @@ MAX_COLS, MAX_NUM_FEATS, MAX_CAT_FEATS, MUESTRA = 150, 30, 10, 150_000
 # Variables del modelo actual (job 03) y columnas que describen la atención del MISMO trimestre (fuga)
 CAT_BASE = ["grupo_edad", "sexo_norm", "tipo_dm_cod", "DEPARTAMENTO"] + sis_aportes.HIST_CAT
 BIN_BASE = ["con_hipertension", "con_obesidad", "con_salud_mental"]
-NUM_BASE = ["EDAD"] + sis_aportes.HIST_COLS          # mismas variables que el modelo del job 03
+NUM_BASE = ["EDAD"] + sis_aportes.HIST_COLS + sis_aportes.CLIN_COLS          # mismas variables que el modelo del job 03
 FUGA = {"CANT_ATENCIONES_HOSP", "DIAS_HOSP", "VALOR_NETO_HOSP", "CANT_ATENCIONES", "VALOR_NETO",
         "NIVEL_ULT_ATE", "HOSPITALIZADO", "VALOR_NETO_LOG1P", "VALOR_NETO_ATIPICO"}
 
@@ -420,7 +420,8 @@ try:
     corte = silver.agg(F.max("FECHA_CORTE")).first()[0]
     if corte is None:
         raise ValueError("Aún no hay cortes del SIS en Silver: sube primero un corte para poder comparar.")
-    base =(sis_aportes.evaluables(sis_aportes.historial(silver)).filter(F.col("FECHA_CORTE") == corte)
+    base =(sis_aportes.clinicas(spark, B, sis_aportes.evaluables(sis_aportes.historial(silver))
+                                .filter(F.col("FECHA_CORTE") == corte))
             .withColumn("label", F.col("hospitalizado").cast("double"))
             .dropna(subset=["label"] + CAT_BASE + BIN_BASE + NUM_BASE)
             .withColumn("k_codigo", F.upper(F.trim(F.col("CODIGO_ANONIMIZADO"))))
