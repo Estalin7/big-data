@@ -97,6 +97,9 @@ def historial(silver):
     inicio = F.add_months(fecha, -3)
     dx = F.col("FECHA_PRIMER_DX").cast("date")
     anios = F.when(dx.isNull(), -1.0).otherwise(F.greatest(F.lit(0.0), F.datediff(inicio, dx) / 365.25))
+    # Categoría vacía rompe el OneHotEncoder ("empty string for name"): vacío o nulo -> SIN_DATO
+    nv = F.trim(F.col("NIVEL_ULT_ATE").cast("string"))
+    nivel = F.when(nv.isNull() | (nv == ""), "SIN_DATO").otherwise(nv)
     com = sum(F.coalesce(F.col(c).cast("double"), F.lit(0.0))
               for c in ("con_hipertension", "con_obesidad", "con_salud_mental"))
     df = (silver.withColumn("hist_disponible", F.coalesce(ok, F.lit(False)).cast("double"))
@@ -107,7 +110,7 @@ def historial(silver):
           .withColumn("hist_valor_neto_log1p", lag(log1p("VALOR_NETO")))
           .withColumn("hist_valor_hosp_log1p", lag(log1p("VALOR_NETO_HOSP")))
           .withColumn("hist_fuera_distrito", lag(fuera))
-          .withColumn("hist_nivel_ult_ate", lag(F.coalesce(F.col("NIVEL_ULT_ATE").cast("string"), F.lit("SIN_DATO"))))
+          .withColumn("hist_nivel_ult_ate", lag(nivel))
           .withColumn("anios_desde_dx", F.round(anios, 2))
           .withColumn("n_comorbilidades", com))
     return df.fillna(-1.0, subset=HIST_COLS[1:]).fillna("SIN_HISTORIAL", subset=HIST_CAT)
