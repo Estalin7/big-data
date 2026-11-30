@@ -19,6 +19,13 @@ CSV nuevo en s3://…/raw/sis/afiliados/
 | `web/dev/mock_server.py` | Servidor local que simula la API y el pipeline para probar el frontend sin AWS (no se despliega) |
 | `../.github/workflows/` (raíz del repo) | `ci.yml` (lint, fmt, validate, plan en PR) · `deploy.yml` (apply en main) · `run-job.yml` (ejecutar jobs a mano) |
 
+## Formatos de fecha
+| Uso | Formato | Ejemplo |
+|---|---|---|
+| Fecha de corte para comandos y API | `YYYY-MM-DD` | `2025-03-31` |
+| Nombre de archivo del corte | `sis_afiliados_AAAAMMDD.csv` | `sis_afiliados_20250331.csv` |
+| Fecha almacenada en el dato SIS | `AAAAMMDD` | `20250331` |
+
 ## Puesta en marcha (una sola vez)
 1. Crea el repo en GitHub y sube esta carpeta.
 2. Bootstrap local (necesitas AWS CLI configurado y Terraform ≥ 1.10):
@@ -33,6 +40,13 @@ CSV nuevo en s3://…/raw/sis/afiliados/
    - **Secret:** `ACCESS_CODE` (mínimo 8 caracteres): el código que se pedirá en el frontend.
 4. Settings → Environments → crea `production` y activa **Required reviewers** (aprobación manual antes del apply).
 5. Haz un PR → corre CI y muestra el `terraform plan`. Al hacer merge a `main`, `deploy.yml` crea toda la infraestructura e imprime `site_url`: esa es la dirección del frontend.
+
+## Solución de problemas
+- **Terraform reporta que falta el backend:** ejecuta `terraform init` con el bucket, clave y región configurados en GitHub Variables.
+- **AWS rechaza la autenticación en CI:** verifica `AWS_ROLE_ARN`, el proveedor OIDC y que el repositorio tenga acceso al rol.
+- **No hay sitio en `site_url`:** confirma que el despliegue terminó y que el job `apply` terminó con estado exitoso.
+- **El frontend mock no inicia:** usa el puerto predeterminado con `python3 web/dev/mock_server.py` o define otro con `PORT=8766`.
+- **La subida conserva el archivo, pero el pipeline no avanza:** revisa los logs de EventBridge y Step Functions para el prefijo `raw/sis/afiliados/`.
 
 ## Operación (todo desde el frontend)
 1. Abre `site_url` e ingresa el código de acceso.
