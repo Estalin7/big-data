@@ -24,8 +24,9 @@ glue = boto3.client("glue", region_name=REGION)
 
 MIMIC_FILES = {"patients.csv.gz", "admissions.csv.gz", "diagnoses_icd.csv.gz"}
 JOBS = {"mimic": "sis-02-metricas-mimic", "train": "sis-03-entrenamiento-rf"}
-# Estados de cada flujo de Step Functions, en orden (etapa Silver, etapa Gold)
-STEPS = {"sis": ["IngestaSilver", "InferenciaGold"], "explorar": ["TransformarSilver", "EvaluarAporteGold"]}
+# Estados de cada flujo de Step Functions, en orden: Silver, Gold, QuickSight
+STEPS = {"sis": ["IngestaSilver", "InferenciaGold", "ActualizarQuickSight"],
+         "explorar": ["TransformarSilver", "EvaluarAporteGold", "ActualizarQuickSight"]}
 # estructurados · semiestructurados · no estructurados (el job 05 elige la transformación por extensión)
 LIBRE_EXT = (".csv", ".csv.gz", ".tsv", ".xlsx", ".parquet",
              ".json", ".json.gz", ".jsonl", ".jsonl.gz", ".xml",
@@ -97,6 +98,15 @@ def _steps_for(execution, names):
     return out
 
 
+def _flujo(tipo, e):
+    f = {"tipo": tipo, "status": e["status"], "start": _iso(e["startDate"]), "stop": _iso(e.get("stopDate")),
+         "steps": _steps_for(e, STEPS[tipo])}
+    if tipo == "explorar":
+        entrada = json.loads(sfn.describe_execution(executionArn=e["executionArn"]).get("input") or "{}")
+        f["archivo"] = entrada.get("detail", {}).get("object", {}).get("key", "").split("/")[-1]
+    return f
+
+
 def _keys(prefix):
     resp = s3.list_objects_v2(Bucket=BUCKET, Prefix=prefix)
     return [{"key": o["Key"], "size": o["Size"], "modified": _iso(o["LastModified"])}
@@ -110,23 +120,15 @@ def status():
         runs = glue.get_job_runs(JobName=name, MaxResults=1).get("JobRuns", [])
         jobs[k] = ({"state": runs[0]["JobRunState"], "started": _iso(runs[0].get("StartedOn")),
                     "error": runs[0].get("ErrorMessage")} if runs else {"state": "NUNCA_EJECUTADO"})
-    # El panel Pipeline muestra el flujo más reciente: un corte del SIS o un dataset de Explorar
-    candidatos = [("sis", execs[0])] if execs else []
+    # Cada vista del frontend tiene su panel Pipeline: el último corte del SIS y el último dataset de Explorar
+    flujos = {"sis": _flujo("sis", execs[0]) if execs else None, "explorar": None}
     if EVAL_MACHINE:
         ev = sfn.list_executions(stateMachineArn=EVAL_MACHINE, maxResults=1)["executions"]
-        candidatos += [("explorar", ev[0])] if ev else []
-    flujo = None
-    if candidatos:
-        tipo, e = max(candidatos, key=lambda c: c[1]["startDate"])
-        flujo = {"tipo": tipo, "status": e["status"], "start": _iso(e["startDate"]), "stop": _iso(e.get("stopDate")),
-                 "steps": _steps_for(e, STEPS[tipo])}
-        if tipo == "explorar":
-            entrada = json.loads(sfn.describe_execution(executionArn=e["executionArn"]).get("input") or "{}")
-            flujo["archivo"] = entrada.get("detail", {}).get("object", {}).get("key", "").split("/")[-1]
+        flujos["explorar"] = _flujo("explorar", ev[0]) if ev else None
     return {
         "executions": [{"name": e["name"], "status": e["status"], "start": _iso(e["startDate"]),
                         "stop": _iso(e.get("stopDate"))} for e in execs],
-        "flujo": flujo,
+        "flujos": flujos,
         "cuts": _keys("raw/sis/afiliados/"),
         "mimic": _keys("raw/mimic/hosp/"),
         "jobs": jobs,

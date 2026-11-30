@@ -14,6 +14,27 @@ data "aws_iam_policy_document" "sfn_perms" {
     actions   = ["glue:StartJobRun", "glue:GetJobRun", "glue:GetJobRuns", "glue:BatchStopJobRun"]
     resources = [for j in aws_glue_job.this : j.arn]
   }
+  statement {
+    actions   = ["lambda:InvokeFunction"]
+    resources = [aws_lambda_function.quicksight_refresh.arn]
+  }
+}
+
+# Paso final de ambos flujos: recarga los datasets SPICE de QuickSight para que el dashboard vea los datos nuevos
+locals {
+  paso_quicksight = {
+    Type       = "Task"
+    Resource   = "arn:aws:states:::lambda:invoke"
+    Parameters = { FunctionName = aws_lambda_function.quicksight_refresh.arn, "Payload.$" = "$" }
+    ResultPath = null
+    Retry = [{
+      ErrorEquals     = ["Lambda.ServiceException", "Lambda.TooManyRequestsException", "Lambda.SdkClientException"]
+      IntervalSeconds = 5
+      MaxAttempts     = 3
+      BackoffRate     = 2
+    }]
+    End = true
+  }
 }
 
 resource "aws_iam_role" "sfn" {
@@ -31,7 +52,7 @@ resource "aws_sfn_state_machine" "incremental" {
   role_arn = aws_iam_role.sfn.arn
 
   definition = jsonencode({
-    Comment = "Ingesta incremental SIS -> inferencia -> Gold"
+    Comment = "Ingesta incremental SIS -> inferencia -> Gold -> QuickSight"
     StartAt = "IngestaSilver"
     States = {
       IngestaSilver = {
@@ -58,8 +79,9 @@ resource "aws_sfn_state_machine" "incremental" {
           MaxAttempts     = 10
           BackoffRate     = 1.5
         }]
-        End = true
+        Next = "ActualizarQuickSight"
       }
+      ActualizarQuickSight = local.paso_quicksight
     }
   })
 }
@@ -125,7 +147,7 @@ resource "aws_sfn_state_machine" "evaluar" {
   role_arn = aws_iam_role.sfn.arn
 
   definition = jsonencode({
-    Comment = "Dato nuevo: Bronze -> Silver (transformación y limpieza) -> Gold (aporte a la predicción)"
+    Comment = "Dato nuevo: Bronze -> Silver (transformación y limpieza) -> Gold (aporte) -> QuickSight"
     StartAt = "TransformarSilver"
     States = {
       TransformarSilver = {
@@ -149,8 +171,9 @@ resource "aws_sfn_state_machine" "evaluar" {
         }
         ResultPath = null
         Retry      = local.reintento_glue
-        End        = true
+        Next       = "ActualizarQuickSight"
       }
+      ActualizarQuickSight = local.paso_quicksight
     }
   })
 }

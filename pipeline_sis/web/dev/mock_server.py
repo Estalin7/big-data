@@ -61,31 +61,34 @@ def iso(t):
 
 def exec_view(e):
     el = time.time() - e["start"]
-    done = el >= SILVER_S + GOLD_S
+    done = el >= SILVER_S + GOLD_S + 2
     return {"name": e["name"], "status": "SUCCEEDED" if done else "RUNNING",
-            "start": iso(e["start"]), "stop": iso(e["start"] + SILVER_S + GOLD_S) if done else None}
+            "start": iso(e["start"]), "stop": iso(e["start"] + SILVER_S + GOLD_S + 2) if done else None}
 
 
-def steps_view(e, s1=SILVER_S, s2=GOLD_S, names=("IngestaSilver", "InferenciaGold")):
-    el = time.time() - e["start"]
-    silver = "done" if el >= s1 else "running"
-    gold = "done" if el >= s1 + s2 else ("running" if el >= s1 else "pending")
-    return [{"name": names[0], "status": silver}, {"name": names[1], "status": gold}]
+def steps_view(e, s1=SILVER_S, s2=GOLD_S, names=("IngestaSilver", "InferenciaGold", "ActualizarQuickSight"), s3=2):
+    el, out, t = time.time() - e["start"], [], 0
+    for name, dur in zip(names, (s1, s2, s3)):
+        st = "done" if el >= t + dur else "running" if el >= t else "pending"
+        out.append({"name": name, "status": st})
+        t += dur
+    return out
 
 
-def flujo_view():
-    """Flujo más reciente para el panel Pipeline: un corte del SIS o un dataset de Explorar."""
-    cand = [("sis", e) for e in state["executions"]] + [("explorar", e) for e in state["evals"]]
-    if not cand:
-        return None
-    tipo, e = max(cand, key=lambda c: c[1]["start"])
-    if tipo == "sis":
+def flujos_view():
+    """Último corte del SIS y último dataset de Explorar, cada uno con sus etapas."""
+    f = {"sis": None, "explorar": None}
+    if state["executions"]:
+        e = max(state["executions"], key=lambda x: x["start"])
         v = exec_view(e)
-        return {"tipo": "sis", "status": v["status"], "start": v["start"], "stop": v["stop"], "steps": steps_view(e)}
-    done = time.time() - e["start"] >= EVAL_S
-    return {"tipo": "explorar", "archivo": e["archivo"], "status": "SUCCEEDED" if done else "RUNNING",
-            "start": iso(e["start"]), "stop": iso(e["start"] + EVAL_S) if done else None,
-            "steps": steps_view(e, EVAL_S / 2, EVAL_S / 2, ("TransformarSilver", "EvaluarAporteGold"))}
+        f["sis"] = {"tipo": "sis", "status": v["status"], "start": v["start"], "stop": v["stop"], "steps": steps_view(e)}
+    if state["evals"]:
+        e = max(state["evals"], key=lambda x: x["start"])
+        done = time.time() - e["start"] >= EVAL_S
+        f["explorar"] = {"tipo": "explorar", "archivo": e["archivo"], "status": "SUCCEEDED" if done else "RUNNING",
+                         "start": iso(e["start"]), "stop": iso(e["start"] + EVAL_S) if done else None,
+                         "steps": steps_view(e, 5, 5, ("TransformarSilver", "EvaluarAporteGold", "ActualizarQuickSight"))}
+    return f
 
 
 def job_view(started):
@@ -135,7 +138,7 @@ class H(SimpleHTTPRequestHandler):
             time.sleep(0.15)
             return self.send_json(200, {
                 "executions": [exec_view(e) for e in ex],
-                "flujo": flujo_view(),
+                "flujos": flujos_view(),
                 "cuts": keys("raw/sis/afiliados/"), "mimic": keys("raw/mimic/hosp/"),
                 "jobs": {k: job_view(v) for k, v in state["jobs"].items()},
             })

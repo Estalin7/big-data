@@ -40,10 +40,12 @@ CSV nuevo en s3://…/raw/sis/afiliados/
 3. **Cortes del SIS:** pestaña *Corte SIS* → elige la fecha de corte y arrastra el CSV. El archivo se guarda como `sis_afiliados_AAAAMMDD.csv` y **el pipeline arranca solo**; el panel ② muestra cada etapa en vivo. Sube otro corte después y aparecerá un nuevo punto en el KPI de evolución sin borrar los anteriores.
 4. **Consultas:** Athena, workgroup `sis-diabetes`, base `sis_diabetes_gold` (sin Crawler ni MSCK REPAIR).
 5. **QuickSight** se configura a mano (origen Athena); pega su URL en `DASHBOARD_URL` para tener el botón en el frontend.
+   El último paso de los dos flujos (`ActualizarQuickSight`, Lambda `sis-quicksight-refresh`) recarga solo los datasets
+   SPICE que leen `sis_diabetes_gold`, así cada corte o dataset nuevo cambia los gráficos sin tocar nada a mano.
 6. Alternativa sin frontend: Actions → *Ejecutar job de Glue*.
 
 ## Evaluar cualquier dataset (¿sirve para el problema?)
-Pestaña **Explorar** del frontend: se sube un archivo de **cualquier tipo de dato** a `raw/explorar/` y EventBridge lanza
+Vista **Explorar datasets** del frontend (con su propio panel Pipeline): se sube un archivo de **cualquier tipo de dato** a `raw/explorar/` y EventBridge lanza
 `sis-evaluar-dataset` → Glue `05_evaluar_dataset.py`, que lo lleva por las mismas capas del lago:
 
 | Tipo | Formatos | Transformación (Bronze → Silver) |
