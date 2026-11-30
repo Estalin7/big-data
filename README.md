@@ -191,3 +191,80 @@ El despliegue puede reproducirse sin depender de cambios manuales en los recurso
 │   └── pyrightconfig.json
 └── README.md
 ```
+
+## Guía de reproducibilidad desde cero
+
+### 1. Prerrequisitos
+
+- Python **3.10 o superior**.
+- Terraform **1.10.5**.
+- AWS CLI configurado con una cuenta y una región válidas.
+- Cuenta de GitHub con permisos para configurar Actions, variables, secrets y environments.
+- Acceso autorizado a MIMIC-IV en PhysioNet, si se ejecuta la integración clínica.
+
+Instale las herramientas locales de Python:
+
+```bash
+python3 -m pip install ruff pyright
+```
+
+Configure la credencial AWS antes del despliegue:
+
+```bash
+aws configure
+aws sts get-caller-identity
+```
+
+### 2. Validación local de código
+
+Desde la raíz del repositorio:
+
+```bash
+ruff check pipeline_sis/glue pipeline_sis/app
+python3 -m compileall -q pipeline_sis/glue pipeline_sis/app
+pyright --project pipeline_sis/pyrightconfig.json pipeline_sis
+```
+
+El archivo `pipeline_sis/ruff.toml` define las reglas activas para Ruff. `pipeline_sis/pyrightconfig.json` configura Python 3.10 y permite que las importaciones específicas de AWS no bloqueen el análisis local.
+
+### 3. Validación de infraestructura
+
+```bash
+terraform -chdir=pipeline_sis/infra/terraform fmt -check -recursive
+terraform -chdir=pipeline_sis/infra/terraform init -backend=false
+terraform -chdir=pipeline_sis/infra/terraform validate
+```
+
+La inicialización sin backend valida el código Terraform sin requerir todavía el bucket remoto.
+
+### 4. Bootstrap remoto
+
+La carpeta `pipeline_sis/infra/bootstrap/` se ejecuta una sola vez para crear el backend de Terraform y, opcionalmente, el proveedor OIDC de GitHub.
+
+```bash
+cd pipeline_sis/infra/bootstrap
+terraform init
+terraform apply \
+  -var="state_bucket=BUCKET_UNICO_DE_ESTADO" \
+  -var="github_repo=OWNER/REPOSITORIO"
+```
+
+Si el proveedor OIDC ya existe en la cuenta AWS:
+
+```bash
+terraform apply \
+  -var="state_bucket=BUCKET_UNICO_DE_ESTADO" \
+  -var="github_repo=OWNER/REPOSITORIO" \
+  -var="create_oidc_provider=false"
+```
+
+En GitHub, configure el Environment `production` y las variables:
+
+- `AWS_ROLE_ARN`
+- `AWS_REGION`
+- `TF_STATE_BUCKET`
+- `ALERT_EMAIL`
+- `DASHBOARD_URL` (opcional)
+
+Configure el Secret `ACCESS_CODE` con al menos ocho caracteres.
+
