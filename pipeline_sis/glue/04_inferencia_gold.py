@@ -72,7 +72,8 @@ um = spark.read.json(f"s3://{B}/models/{MODEL_VERSION}/metricas/").select("umbra
 scored = (model.transform(nuevo)
           .withColumn("prob_riesgo", F.round(vector_to_array("probability")[1], 4))
           .withColumn("nivel_riesgo",
-                      F.when(F.col("prob_riesgo") >= um.umbral_alto, "Alto")
+                      F.when(F.col("dx_en_trimestre") == 1, "Nuevo diagnóstico")   # fuera del modelo
+                       .when(F.col("prob_riesgo") >= um.umbral_alto, "Alto")
                        .when(F.col("prob_riesgo") >= um.umbral_medio, "Medio").otherwise("Bajo")))
 
 # 3) Cruce con catálogo MIMIC (tabla pequeña -> broadcast; técnica de optimización 3.6)
@@ -96,11 +97,16 @@ fact.write.mode("overwrite").partitionBy("fecha_corte").parquet(FACT)
 
 # 4b) KPI de valor: si el SIS hace seguimiento solo al grupo de riesgo alto, ¿qué parte de las hospitalizaciones
 #     del trimestre alcanza? lift = % de hospitalizaciones captadas / % de afiliados revisados (azar = 1).
+#     Se mide sobre la población del modelo; los diagnosticados en el trimestre se cuentan aparte (nuevos_dx).
 hosp, alto = F.col("hospitalizado") == 1, F.col("nivel_riesgo") == "Alto"
+nuevo_dx = F.col("nivel_riesgo") == "Nuevo diagnóstico"
 pct = lambda a, b: F.round(100 * F.col(a) / F.col(b), 2)
 kpi = (spark.read.parquet(FACT).filter(F.col("fecha_corte").cast("string").isin(pendientes))
        .groupBy("fecha_corte", "modelo_version")
-       .agg(F.count(F.lit(1)).alias("afiliados"), F.sum(hosp.cast("long")).alias("hospitalizados"),
+       .agg(F.sum((~nuevo_dx).cast("long")).alias("afiliados"),
+            F.sum((hosp & ~nuevo_dx).cast("long")).alias("hospitalizados"),
+            F.sum(nuevo_dx.cast("long")).alias("nuevos_dx"),
+            F.sum((hosp & nuevo_dx).cast("long")).alias("hosp_nuevos_dx"),
             F.sum(alto.cast("long")).alias("riesgo_alto"),
             F.sum((F.col("nivel_riesgo") == "Medio").cast("long")).alias("riesgo_medio"),
             F.sum((hosp & alto).cast("long")).alias("hosp_en_alto"),
@@ -111,6 +117,7 @@ kpi = (spark.read.parquet(FACT).filter(F.col("fecha_corte").cast("string").isin(
        .withColumn("precision_alto_pct", pct("hosp_en_alto", "riesgo_alto"))
        .withColumn("lift_alto", F.round(F.col("captura_alto_pct") / F.col("pct_afiliados_alto"), 2))
        .withColumn("captura_alto_medio_pct", pct("hosp_en_alto_medio", "hospitalizados"))
+       .withColumn("tasa_hosp_nuevos_dx_pct", pct("hosp_nuevos_dx", "nuevos_dx"))
        .withColumn("fecha_proceso", F.date_format(F.current_timestamp(), "yyyy-MM-dd HH:mm:ss")))
 kpi.coalesce(1).write.mode("overwrite").partitionBy("fecha_corte").parquet(f"s3://{B}/gold/kpi_valor/")
 

@@ -77,6 +77,7 @@ def aplicar(spark, bucket, df, aportes):
 # Historial: lo que pasó en el corte ANTERIOR del mismo afiliado, que ya se conoce cuando se predice el trimestre
 # actual (no es fuga). Solo cuenta si ese corte es el trimestre previo (<= 120 días); si no, -1 / SIN_HISTORIAL.
 # Además: años desde el primer diagnóstico (al inicio del trimestre) y número de comorbilidades.
+# dx_en_trimestre marca a los diagnosticados durante el trimestre: quedan fuera del modelo (ver evaluables()).
 HIST_COLS = ["hist_disponible", "hist_hospitalizado", "hist_atenciones", "hist_atenciones_hosp", "hist_dias_hosp",
              "hist_valor_neto_log1p", "hist_valor_hosp_log1p", "hist_fuera_distrito",
              "anios_desde_dx", "n_comorbilidades"]
@@ -112,5 +113,13 @@ def historial(silver):
           .withColumn("hist_fuera_distrito", lag(fuera))
           .withColumn("hist_nivel_ult_ate", lag(nivel))
           .withColumn("anios_desde_dx", F.round(anios, 2))
-          .withColumn("n_comorbilidades", com))
+          .withColumn("n_comorbilidades", com)
+          .withColumn("dx_en_trimestre", F.coalesce(dx > inicio, F.lit(False)).cast("int")))
     return df.fillna(-1.0, subset=HIST_COLS[1:]).fillna("SIN_HISTORIAL", subset=HIST_CAT)
+
+
+def evaluables(df):
+    """Población del modelo: afiliados ya diagnosticados al inicio del trimestre. Quien recibe el diagnóstico de
+    diabetes DURANTE el trimestre (~9 % se hospitaliza, frente a ~1 %) muchas veces lo recibe en la misma
+    hospitalización: al inicio del trimestre no estaba en el padrón y no se le puede predecir. Usarlo sería fuga."""
+    return df.filter(F.col("dx_en_trimestre") == 0)

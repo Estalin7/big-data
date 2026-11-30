@@ -420,7 +420,7 @@ try:
     corte = silver.agg(F.max("FECHA_CORTE")).first()[0]
     if corte is None:
         raise ValueError("Aún no hay cortes del SIS en Silver: sube primero un corte para poder comparar.")
-    base =(sis_aportes.historial(silver).filter(F.col("FECHA_CORTE") == corte)
+    base =(sis_aportes.evaluables(sis_aportes.historial(silver)).filter(F.col("FECHA_CORTE") == corte)
             .withColumn("label", F.col("hospitalizado").cast("double"))
             .dropna(subset=["label"] + CAT_BASE + BIN_BASE + NUM_BASE)
             .withColumn("k_codigo", F.upper(F.trim(F.col("CODIGO_ANONIMIZADO"))))
