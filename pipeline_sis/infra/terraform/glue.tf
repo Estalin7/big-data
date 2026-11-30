@@ -8,8 +8,8 @@ locals {
     "sis-01-ingesta-silver" = { script = "01_ingesta_sis_silver.py", bookmark = "job-bookmark-enable", clase = "STANDARD", modulos = "" }
     "sis-02-metricas-mimic" = { script = "02_metricas_mimic.py", bookmark = "job-bookmark-disable", clase = "FLEX", modulos = "" }
     # STANDARD: ahora también lo lanza Step Functions al incorporar un dataset útil (FLEX puede tardar en arrancar)
-    "sis-03-entrenamiento-rf" = { script = "03_entrenamiento_modelo.py", bookmark = "job-bookmark-disable", clase = "STANDARD", modulos = "", timeout = 60, workers = 4 }
-    "sis-04-inferencia-gold"  = { script = "04_inferencia_gold.py", bookmark = "job-bookmark-disable", clase = "STANDARD", modulos = "" }
+    "sis-03-entrenamiento-rf" = { script = "03_entrenamiento_modelo.py", bookmark = "job-bookmark-disable", clase = "STANDARD", modulos = "", timeout = 90, workers = 6 }
+    "sis-04-inferencia-gold"  = { script = "04_inferencia_gold.py", bookmark = "job-bookmark-disable", clase = "STANDARD", modulos = "", timeout = 45, workers = 4 }
     # Evalúa si cualquier dato subido a raw/explorar/ (estructurado, semiestructurado o no estructurado) aporta
     # al problema. pypdf y openpyxl leen PDF y Excel; Glue los instala al arrancar (~30 s).
     "sis-05-evaluar-dataset" = { script = "05_evaluar_dataset.py", bookmark = "job-bookmark-disable", clase = "STANDARD",

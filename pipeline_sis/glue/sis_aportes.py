@@ -81,9 +81,11 @@ def aplicar(spark, bucket, df, aportes):
 # dx_en_trimestre marca a los diagnosticados durante el trimestre: quedan fuera del modelo (ver evaluables()).
 HIST_COLS = ["hist_disponible", "hist_hospitalizado", "hist_atenciones", "hist_atenciones_hosp", "hist_dias_hosp",
              "hist_valor_neto_log1p", "hist_valor_hosp_log1p", "hist_fuera_distrito",
-             "anios_desde_dx", "n_comorbilidades", "terr_tasa_hosp_distrito_prev", "terr_tasa_hosp_provincia_prev"]
+             "anios_desde_dx", "n_comorbilidades", "terr_tasa_hosp_distrito_prev", "terr_tasa_hosp_provincia_prev",
+             "hist_cortes_4t", "hist_hosp_4t", "hist_dias_hosp_4t", "hist_valor_neto_4t_log1p"]
 HIST_CAT = ["hist_nivel_ult_ate"]
 MAX_DIAS_HIST = 120
+DIAS_4T = 370           # ventana de tendencia: los cuatro trimestres anteriores
 SUAVIZADO = 50          # pseudo-afiliados de la tasa nacional: estabiliza la tasa de distritos pequeños
 
 
@@ -122,7 +124,15 @@ def historial(silver):
     nivel = F.when(nv.isNull() | (nv == ""), "SIN_DATO").otherwise(nv)
     com = sum(F.coalesce(F.col(c).cast("double"), F.lit(0.0))
               for c in ("con_hipertension", "con_obesidad", "con_salud_mental"))
+    # Tendencia: cortes anteriores del mismo afiliado dentro de los últimos ~4 trimestres (excluye el actual)
+    w4 = (Window.partitionBy("CODIGO_ANONIMIZADO").orderBy(F.datediff(fecha, F.lit("2000-01-01")))
+          .rangeBetween(-DIAS_4T, -1))
+    suma4 = lambda c: F.sum(F.coalesce(F.col(c).cast("double"), F.lit(0.0))).over(w4)
     df = (silver.withColumn("hist_disponible", F.coalesce(ok, F.lit(False)).cast("double"))
+          .withColumn("hist_cortes_4t", F.count(F.lit(1)).over(w4).cast("double"))
+          .withColumn("hist_hosp_4t", suma4("hospitalizado"))
+          .withColumn("hist_dias_hosp_4t", suma4("DIAS_HOSP"))
+          .withColumn("hist_valor_neto_4t_log1p", F.log1p(suma4("VALOR_NETO")))
           .withColumn("hist_hospitalizado", lag(F.col("hospitalizado").cast("double")))
           .withColumn("hist_atenciones", lag(F.col("CANT_ATENCIONES").cast("double")))
           .withColumn("hist_atenciones_hosp", lag(F.col("CANT_ATENCIONES_HOSP").cast("double")))

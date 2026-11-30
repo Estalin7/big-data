@@ -67,7 +67,7 @@ val, test = val.cache(), test.cache()
 
 # Entrenamiento con todos los positivos y una muestra de negativos (evento raro: ~1.4 %). Acelera el ajuste sin
 # perder casos; las probabilidades se desplazan, pero el umbral se elige después en validación sin muestrear.
-FRAC_NEG = 0.30
+FRAC_NEG = 0.10          # con 12 cortes hay ~8 M de registros: 10 % de negativos basta (~1 M filas)
 train = train.sampleBy("label", {1.0: 1.0, 0.0: FRAC_NEG}, seed=42).cache()
 n = train.count()
 n_pos = train.filter("label = 1").count()
