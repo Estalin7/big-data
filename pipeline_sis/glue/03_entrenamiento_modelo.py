@@ -45,7 +45,8 @@ MODEL_VERSION = "rf_riesgo_sis_v1"
 
 MODEL_PATH = f"s3://{B}/models/{MODEL_VERSION}/pipeline/"
 # Historial del trimestre anterior (uso de servicios y hospitalización previa): el predictor más fuerte
-df = (sis_aportes.historial(spark.read.parquet(f"s3://{B}/silver/sis/afiliados_limpio/"))
+# Solo afiliados ya diagnosticados al inicio del trimestre (los diagnosticados durante él serían fuga)
+df = (sis_aportes.evaluables(sis_aportes.historial(spark.read.parquet(f"s3://{B}/silver/sis/afiliados_limpio/")))
       .withColumn("label", F.col(LABEL_COL).cast("double"))
       .dropna(subset=["label"] + CAT_COLS + BIN_COLS + NUM_COLS))
 for c in BIN_COLS + NUM_COLS:

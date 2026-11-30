@@ -45,6 +45,9 @@ locals {
         { name = "lift_alto", type = "double" },
         { name = "captura_alto_medio_pct", type = "double" },
         { name = "fecha_proceso", type = "string" },
+        { name = "nuevos_dx", type = "bigint" },
+        { name = "hosp_nuevos_dx", type = "bigint" },
+        { name = "tasa_hosp_nuevos_dx_pct", type = "double" },
       ]
     }
     dim_territorio = {
