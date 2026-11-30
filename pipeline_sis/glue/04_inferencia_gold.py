@@ -57,7 +57,8 @@ if not pendientes:
     sys.exit(0)
 print("Cortes a procesar:", pendientes)
 
-nuevo = silver_all.filter(F.col("FECHA_CORTE").cast("string").isin(pendientes))
+# El historial se calcula sobre todos los cortes (necesita el anterior) y luego se filtran los pendientes
+nuevo = sis_aportes.historial(silver_all).filter(F.col("FECHA_CORTE").cast("string").isin(pendientes))
 for c in BIN_COLS + ["EDAD"]:
     nuevo = nuevo.withColumn(c, F.col(c).cast("double"))
 

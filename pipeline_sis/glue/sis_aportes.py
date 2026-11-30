@@ -5,10 +5,13 @@
 
 El job 05 agrega un dataset al registro cuando mejora el modelo; el job 03 entrena con todos los registrados y
 guarda la lista usada junto al modelo; el job 04 aplica esa misma lista al calcular el riesgo. Lo comparte
-Glue con --extra-py-files."""
+Glue con --extra-py-files.
+
+También define el historial del afiliado (historial()): lo que pasó en el corte anterior, si es el trimestre previo."""
 import hashlib
 import json
 
+from pyspark.sql import Window
 from pyspark.sql import functions as F
 
 REGISTRO = "config/aportes.json"
@@ -68,3 +71,27 @@ def aplicar(spark, bucket, df, aportes):
                 .join(t, "_K", "left").drop("_K"))
         cols += nombres
     return df.fillna(-1.0, subset=cols), cols
+
+
+# ---------- Historial del afiliado: uso de servicios en el trimestre anterior ----------
+# No es fuga: describe el corte ANTERIOR, que ya se conoce cuando se predice el trimestre actual. Solo cuenta si el
+# corte anterior es el trimestre previo (<= 120 días); si no hay (primer corte o un salto de años), queda en -1.
+HIST_COLS = ["hist_disponible", "hist_hospitalizado", "hist_atenciones", "hist_atenciones_hosp", "hist_dias_hosp",
+             "hist_valor_neto_log1p"]
+MAX_DIAS_HIST = 120
+
+
+def historial(silver):
+    """Agrega HIST_COLS a la tabla Silver completa (todos los cortes). Filtra el corte después de llamarla."""
+    w = Window.partitionBy("CODIGO_ANONIMIZADO").orderBy("FECHA_CORTE")
+    fecha = F.col("FECHA_CORTE").cast("date")
+    previo = F.lag(fecha).over(w)
+    ok = F.datediff(fecha, previo) <= MAX_DIAS_HIST
+    lag = lambda c: F.when(ok, F.lag(c).over(w))
+    df = (silver.withColumn("hist_disponible", F.coalesce(ok, F.lit(False)).cast("double"))
+          .withColumn("hist_hospitalizado", lag(F.col("hospitalizado").cast("double")))
+          .withColumn("hist_atenciones", lag(F.col("CANT_ATENCIONES").cast("double")))
+          .withColumn("hist_atenciones_hosp", lag(F.col("CANT_ATENCIONES_HOSP").cast("double")))
+          .withColumn("hist_dias_hosp", lag(F.col("DIAS_HOSP").cast("double")))
+          .withColumn("hist_valor_neto_log1p", lag(F.log1p(F.coalesce(F.col("VALOR_NETO").cast("double"), F.lit(0.0))))))
+    return df.fillna(-1.0, subset=HIST_COLS[1:])

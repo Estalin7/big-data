@@ -13,7 +13,7 @@ que el job 05 declaró «Útil»), guarda esa lista junto al modelo para que el 
 y agrega una fila a gold/historial_modelo/ para ver en el dashboard cómo cambia el modelo con cada aporte."""
 import sys, json, datetime
 import boto3
-import sis_aportes
+import sis_aportes                      # aportes externos e historial del afiliado
 from awsglue.utils import getResolvedOptions
 from pyspark.context import SparkContext
 from awsglue.context import GlueContext
@@ -43,7 +43,8 @@ NUM_COLS  = ["EDAD"]
 MODEL_VERSION = "rf_riesgo_sis_v1"
 
 MODEL_PATH = f"s3://{B}/models/{MODEL_VERSION}/pipeline/"
-df = (spark.read.parquet(f"s3://{B}/silver/sis/afiliados_limpio/")
+# Historial del trimestre anterior (uso de servicios y hospitalización previa): el predictor más fuerte
+df = (sis_aportes.historial(spark.read.parquet(f"s3://{B}/silver/sis/afiliados_limpio/"))
       .withColumn("label", F.col(LABEL_COL).cast("double"))
       .dropna(subset=["label"] + CAT_COLS + BIN_COLS + NUM_COLS))
 for c in BIN_COLS + NUM_COLS:
@@ -52,7 +53,7 @@ for c in BIN_COLS + NUM_COLS:
 s3 = boto3.client("s3")
 aportes = sis_aportes.leer_registro(s3, B)
 df, AP_COLS = sis_aportes.aplicar(spark, B, df, aportes)
-NUM_COLS = NUM_COLS + AP_COLS
+NUM_COLS = NUM_COLS + sis_aportes.HIST_COLS + AP_COLS
 n_cortes = df.select("FECHA_CORTE").distinct().count()
 print(f"Aportes incorporados: {[a['archivo'] for a in aportes]} -> {len(AP_COLS)} variables")
 
@@ -125,7 +126,8 @@ sis_aportes.guardar_registro(s3, B, aportes, key=f"models/{MODEL_VERSION}/aporte
 # Historial (Gold): una fila por entrenamiento para el gráfico «evolución del modelo»
 ahora = datetime.datetime.now(datetime.timezone.utc)
 hist = {"fecha_entrenamiento": ahora.strftime("%Y-%m-%d %H:%M:%S"), "modelo": MODEL_VERSION,
-        "n_aportes": len(aportes), "aportes": ", ".join(a["archivo"] for a in aportes) or "ninguno (solo SIS)",
+        "n_aportes": len(aportes),
+        "aportes": "historial trimestral" + "".join(" + " + a["archivo"] for a in aportes),
         "n_variables": len(CAT_COLS) + len(BIN_COLS) + len(NUM_COLS), "cortes": n_cortes,
         "auc_pr": float(metrics["auc_pr"]), "auc_roc": float(metrics["auc_roc"]), "recall": float(rc),
         "precision": float(p), "f2": float(f2), "umbral_alto": float(best_t)}

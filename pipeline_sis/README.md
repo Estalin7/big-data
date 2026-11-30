@@ -103,6 +103,7 @@ Actions no destruye nada por sí solo. Para borrar todo: `cd infra/terraform && 
 - CSV separado por comas, 24 columnas, sin comillas. Valores `SI`/`NO`, `SEXO` = `FEMENINO`/`MASCULINO`.
 - **Periodo del corte = `FECHA_AFILIADOS_SIS`** (p. ej. 20230331). `FECHA_CORTE` del archivo es la fecha en que se generó el conjunto (20251016 en todas las filas) y se conserva como `FECHA_GENERACION`. Si se particionara por ella, dos cortes trimestrales se sobrescribirían.
 - Etiqueta del modelo: `hospitalizado = CANT_ATENCIONES_HOSP > 0` (8 185 de 539 286 = 1.52 %, la línea base del informe). Las columnas de atención del mismo trimestre no son predictores.
+- Historial del afiliado (`hist_*`, `sis_aportes.historial`): atenciones, hospitalización, días y gasto del **corte anterior**, solo si es el trimestre previo (≤ 120 días); sin él, `-1` y `hist_disponible = 0`. Lo usan los jobs 03, 04 y 05. Haberse hospitalizado el trimestre anterior multiplica ~12 veces el riesgo (11.1 % frente a 0.9 %, sep → dic 2025).
 - Perfil SIS–MIMIC: `grupo_edad` (`<18`, `18-44`, `45-64`, `65+`) + `sexo_norm` (`M`/`F`). Solo perfiles MIMIC con ≥30 pacientes; el resto queda `sin_ref_mimic = 1` (los menores de 18).
 
 ## Supuestos a verificar
