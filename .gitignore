@@ -9,3 +9,8 @@ data/
 .claude/
 .DS_Store
 .env
+*.swp
+*~
+*.bak
+.idea/
+.vscode/
