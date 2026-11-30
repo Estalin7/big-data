@@ -16,6 +16,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 PORT = int(os.environ.get("PORT", "8765"))
 CODE = os.environ.get("ACCESS_CODE", "demo1234")
 WEB = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Duraciones simuladas de las etapas; pueden ajustarse sin afectar al servidor de producción.
 SILVER_S, GOLD_S, JOB_S = 7, 9, 8  # duración simulada de cada etapa (s)
 
 EVAL_S = 12
