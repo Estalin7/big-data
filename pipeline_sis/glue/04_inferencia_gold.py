@@ -93,6 +93,26 @@ fact = (scored
                 "modelo_version", "fecha_proceso", F.col("FECHA_CORTE").cast("date").alias("fecha_corte")))
 fact.write.mode("overwrite").partitionBy("fecha_corte").parquet(FACT)
 
+# 4b) KPI de valor: si el SIS hace seguimiento solo al grupo de riesgo alto, ¿qué parte de las hospitalizaciones
+#     del trimestre alcanza? lift = % de hospitalizaciones captadas / % de afiliados revisados (azar = 1).
+hosp, alto = F.col("hospitalizado") == 1, F.col("nivel_riesgo") == "Alto"
+pct = lambda a, b: F.round(100 * F.col(a) / F.col(b), 2)
+kpi = (spark.read.parquet(FACT).filter(F.col("fecha_corte").cast("string").isin(pendientes))
+       .groupBy("fecha_corte", "modelo_version")
+       .agg(F.count(F.lit(1)).alias("afiliados"), F.sum(hosp.cast("long")).alias("hospitalizados"),
+            F.sum(alto.cast("long")).alias("riesgo_alto"),
+            F.sum((F.col("nivel_riesgo") == "Medio").cast("long")).alias("riesgo_medio"),
+            F.sum((hosp & alto).cast("long")).alias("hosp_en_alto"),
+            F.sum((hosp & F.col("nivel_riesgo").isin("Alto", "Medio")).cast("long")).alias("hosp_en_alto_medio"))
+       .withColumn("tasa_hospitalizacion_pct", pct("hospitalizados", "afiliados"))
+       .withColumn("pct_afiliados_alto", pct("riesgo_alto", "afiliados"))
+       .withColumn("captura_alto_pct", pct("hosp_en_alto", "hospitalizados"))
+       .withColumn("precision_alto_pct", pct("hosp_en_alto", "riesgo_alto"))
+       .withColumn("lift_alto", F.round(F.col("captura_alto_pct") / F.col("pct_afiliados_alto"), 2))
+       .withColumn("captura_alto_medio_pct", pct("hosp_en_alto_medio", "hospitalizados"))
+       .withColumn("fecha_proceso", F.date_format(F.current_timestamp(), "yyyy-MM-dd HH:mm:ss")))
+kpi.coalesce(1).write.mode("overwrite").partitionBy("fecha_corte").parquet(f"s3://{B}/gold/kpi_valor/")
+
 # 5) Dimensiones (rutas distintas a las leídas)
 (silver_all.select(*TERR_COLS).distinct()
      .withColumn("territorio_id", F.xxhash64(*[F.col(c).cast("string") for c in TERR_COLS]))

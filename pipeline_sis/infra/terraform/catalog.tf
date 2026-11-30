@@ -27,6 +27,26 @@ locals {
         { name = "fecha_proceso", type = "timestamp" },
       ]
     }
+    # Valor para el SIS: una fila por corte. ¿Qué parte de las hospitalizaciones concentra el grupo de riesgo alto?
+    kpi_valor = {
+      partitioned = true
+      columns = [
+        { name = "modelo_version", type = "string" },
+        { name = "afiliados", type = "bigint" },
+        { name = "hospitalizados", type = "bigint" },
+        { name = "riesgo_alto", type = "bigint" },
+        { name = "riesgo_medio", type = "bigint" },
+        { name = "hosp_en_alto", type = "bigint" },
+        { name = "hosp_en_alto_medio", type = "bigint" },
+        { name = "tasa_hospitalizacion_pct", type = "double" },
+        { name = "pct_afiliados_alto", type = "double" },
+        { name = "captura_alto_pct", type = "double" },
+        { name = "precision_alto_pct", type = "double" },
+        { name = "lift_alto", type = "double" },
+        { name = "captura_alto_medio_pct", type = "double" },
+        { name = "fecha_proceso", type = "string" },
+      ]
+    }
     dim_territorio = {
       partitioned = false
       columns = [
