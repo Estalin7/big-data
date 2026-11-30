@@ -69,6 +69,9 @@ La integración no vincula a una persona concreta; combina indicadores agregados
 
 ## Arquitectura de datos y nube
 
+<img width="1376" height="768" alt="WhatsApp Image 2026-11-29 at 10 44 59 PM" src="https://github.com/user-attachments/assets/ec08fee3-b986-4ea4-bcc4-8bae27466285" />
+
+
 ### Patrón Medallion en Amazon S3
 
 ```text
