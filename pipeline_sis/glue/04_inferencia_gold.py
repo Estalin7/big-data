@@ -109,6 +109,7 @@ pct = lambda a, b: F.round(100 * F.col(a) / F.col(b), 2)
 kpi = (spark.read.parquet(FACT).filter(F.col("fecha_corte").cast("string").isin(pendientes))
        .groupBy("fecha_corte", "modelo_version")
        .agg(F.sum((~nuevo_dx).cast("long")).alias("afiliados"),
+            F.count(sis_aportes.LABEL_12M).alias("_etiquetados"),
             F.sum((hosp & ~nuevo_dx).cast("long")).alias("hospitalizados"),
             F.sum(nuevo_dx.cast("long")).alias("nuevos_dx"),
             F.sum((hosp & nuevo_dx).cast("long")).alias("hosp_nuevos_dx"),
@@ -116,6 +117,9 @@ kpi = (spark.read.parquet(FACT).filter(F.col("fecha_corte").cast("string").isin(
             F.sum((F.col("nivel_riesgo") == "Medio").cast("long")).alias("riesgo_medio"),
             F.sum((hosp & alto).cast("long")).alias("hosp_en_alto"),
             F.sum((hosp & F.col("nivel_riesgo").isin("Alto", "Medio")).cast("long")).alias("hosp_en_alto_medio"))
+       # Ventana de 12 meses aún abierta (ninguna etiqueta): las columnas que dependen de ella quedan NULL, no 0
+       .withColumns({c: F.when(F.col("_etiquetados") > 0, F.col(c)) for c in
+                     ("hospitalizados", "hosp_nuevos_dx", "hosp_en_alto", "hosp_en_alto_medio")}).drop("_etiquetados")
        .withColumn("tasa_hospitalizacion_pct", pct("hospitalizados", "afiliados"))
        .withColumn("pct_afiliados_alto", pct("riesgo_alto", "afiliados"))
        .withColumn("captura_alto_pct", pct("hosp_en_alto", "hospitalizados"))
