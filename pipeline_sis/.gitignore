@@ -3,3 +3,6 @@
 tfplan
 __pycache__/
 .build/
+.venv/
+.ruff_cache/
+.pytest_cache/
