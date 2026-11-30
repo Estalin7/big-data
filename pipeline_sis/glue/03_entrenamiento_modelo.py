@@ -85,10 +85,10 @@ ohe = OneHotEncoder(inputCols=[f"{c}_idx" for c in CAT_COLS],
 asm = VectorAssembler(inputCols=[f"{c}_ohe" for c in CAT_COLS] + BIN_COLS + NUM_COLS, outputCol="features")
 candidatos = {
     "Random Forest": RandomForestClassifier(labelCol="label", featuresCol="features", weightCol="peso",
-                                            numTrees=200, maxDepth=10, minInstancesPerNode=20,
+                                            numTrees=300, maxDepth=12, minInstancesPerNode=20,
                                             featureSubsetStrategy="sqrt", seed=42),
     "Gradient Boosting": GBTClassifier(labelCol="label", featuresCol="features", weightCol="peso",
-                                       maxIter=80, maxDepth=5, stepSize=0.1, subsamplingRate=0.8,
+                                       maxIter=150, maxDepth=6, stepSize=0.05, subsamplingRate=0.8,
                                        minInstancesPerNode=20, seed=42),
 }
 pr = lambda d: BinaryClassificationEvaluator(labelCol="label", rawPredictionCol="p1v",
@@ -114,19 +114,27 @@ def prf(tp, fp, fn, beta=2.0):
     f = (1 + beta**2) * p * rc / (beta**2 * p + rc) if p + rc else 0.0
     return p, rc, f
 
-# Umbral que maximiza F2 (prioriza recall sin destruir precisión) en validación, con los afiliados con historial
-vp = con_prob(val).filter(con_hist).select("label", "p1").cache()
-if vp.filter("label = 1").count() < 100:          # aún no hay dos trimestres seguidos: toda la validación
-    vp = con_prob(val).select("label", "p1").cache()
+# Umbral que maximiza F2 (prioriza recall sin destruir precisión) en validación, uno para los afiliados con
+# trimestre anterior y otro para los que no lo tienen: sus probabilidades tienen escalas distintas.
+vp_all = con_prob(val).select("label", "p1", "hist_disponible").cache()
 grid = sorted({round(x * 0.01, 2) for x in range(1, 100)})
-aggs = []
-for t in grid:
-    k = str(t).replace(".", "_")
-    aggs += [F.sum(F.when((F.col("p1") >= t) & (F.col("label") == 1), 1).otherwise(0)).alias(f"tp_{k}"),
-             F.sum(F.when((F.col("p1") >= t) & (F.col("label") == 0), 1).otherwise(0)).alias(f"fp_{k}"),
-             F.sum(F.when((F.col("p1") < t) & (F.col("label") == 1), 1).otherwise(0)).alias(f"fn_{k}")]
-r = vp.agg(*aggs).first().asDict()
-best_t = max(grid, key=lambda t: prf(*[r[f"{m}_{str(t).replace('.', '_')}"] for m in ("tp", "fp", "fn")])[2])
+
+
+def umbral_f2(d):
+    aggs = []
+    for t in grid:
+        k = str(t).replace(".", "_")
+        aggs += [F.sum(F.when((F.col("p1") >= t) & (F.col("label") == 1), 1).otherwise(0)).alias(f"tp_{k}"),
+                 F.sum(F.when((F.col("p1") >= t) & (F.col("label") == 0), 1).otherwise(0)).alias(f"fp_{k}"),
+                 F.sum(F.when((F.col("p1") < t) & (F.col("label") == 1), 1).otherwise(0)).alias(f"fn_{k}")]
+    r = d.agg(*aggs).first().asDict()
+    return max(grid, key=lambda t: prf(*[r[f"{m}_{str(t).replace('.', '_')}"] or 0 for m in ("tp", "fp", "fn")])[2])
+
+
+best_t0 = umbral_f2(vp_all.filter(~con_hist))
+best_t = umbral_f2(vp_all.filter(con_hist)) if vp_all.filter(con_hist & (F.col("label") == 1)).count() >= 100 else best_t0
+print(f"Umbral Alto con historial={best_t}  sin historial={best_t0}")
+umbral = F.when(con_hist, F.lit(best_t)).otherwise(F.lit(best_t0))
 
 # Métricas finales en TEST: todos los afiliados y solo los que tienen trimestre anterior
 tp_df = con_prob(test).cache()
@@ -134,7 +142,7 @@ tp_df = con_prob(test).cache()
 def evaluar(d):
     ev = lambda m: BinaryClassificationEvaluator(labelCol="label", rawPredictionCol="rawPrediction",
                                                  metricName=m).evaluate(d)
-    pred = F.when(F.col("p1") >= best_t, 1).otherwise(0)
+    pred = F.when(F.col("p1") >= umbral, 1).otherwise(0)
     row = d.agg(
         F.sum(F.when((pred == 1) & (F.col("label") == 1), 1).otherwise(0)).alias("tp"),
         F.sum(F.when((pred == 1) & (F.col("label") == 0), 1).otherwise(0)).alias("fp"),
@@ -153,7 +161,8 @@ th = tp_df.filter(con_hist)
 m_hist = evaluar(th) if th.filter("label = 1").count() > 0 else {k: float("nan") for k in m_all}
 p, rc, f2 = m_all["precision"], m_all["recall"], m_all["f2"]
 metrics = {"modelo": MODEL_VERSION, "algoritmo": ALGORITMO, "etiqueta": LABEL_COL, "umbral_alto": best_t,
-           "umbral_medio": round(best_t / 2, 3), "tasa_positivos_train": n_pos / n, "w_pos": w_pos, "w_neg": w_neg,
+           "umbral_medio": round(best_t / 2, 3), "umbral_alto_sin_historial": best_t0,
+           "umbral_medio_sin_historial": round(best_t0 / 2, 3), "tasa_positivos_train": n_pos / n, "w_pos": w_pos, "w_neg": w_neg,
            **m_all, **{f"{k}_historial": v for k, v in m_hist.items()},
            **{f"auc_pr_val_{k.split()[0].lower()}": v[2] for k, v in modelos.items()}}
 print(json.dumps(metrics, indent=2))

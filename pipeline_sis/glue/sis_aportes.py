@@ -76,13 +76,32 @@ def aplicar(spark, bucket, df, aportes):
 # ---------- Variables del afiliado para el modelo (jobs 03, 04 y 05) ----------
 # Historial: lo que pasó en el corte ANTERIOR del mismo afiliado, que ya se conoce cuando se predice el trimestre
 # actual (no es fuga). Solo cuenta si ese corte es el trimestre previo (<= 120 días); si no, -1 / SIN_HISTORIAL.
-# Además: años desde el primer diagnóstico (al inicio del trimestre) y número de comorbilidades.
+# Además: años desde el primer diagnóstico (al inicio del trimestre), número de comorbilidades y la tasa de
+# hospitalización de su distrito y provincia en el corte anterior.
 # dx_en_trimestre marca a los diagnosticados durante el trimestre: quedan fuera del modelo (ver evaluables()).
 HIST_COLS = ["hist_disponible", "hist_hospitalizado", "hist_atenciones", "hist_atenciones_hosp", "hist_dias_hosp",
              "hist_valor_neto_log1p", "hist_valor_hosp_log1p", "hist_fuera_distrito",
-             "anios_desde_dx", "n_comorbilidades"]
+             "anios_desde_dx", "n_comorbilidades", "terr_tasa_hosp_distrito_prev", "terr_tasa_hosp_provincia_prev"]
 HIST_CAT = ["hist_nivel_ult_ate"]
 MAX_DIAS_HIST = 120
+SUAVIZADO = 50          # pseudo-afiliados de la tasa nacional: estabiliza la tasa de distritos pequeños
+
+
+def _tasas_territoriales(silver):
+    """Tasa de hospitalización de cada distrito (UBIGEO) y provincia en el corte ANTERIOR, suavizada hacia la tasa
+    nacional. Se une al corte siguiente: es información conocida al predecir, sin límite de 120 días (cambia lento)."""
+    c = F.col("FECHA_CORTE").cast("date")
+    hosp = F.col("hospitalizado").cast("double")
+    mapa = (silver.select(c.alias("_prev")).distinct()
+            .withColumn("_c", F.lead("_prev").over(Window.orderBy("_prev"))).dropna())
+    nac = silver.groupBy(c.alias("_prev")).agg(F.avg(hosp).alias("_g"))
+
+    def tasa(cols, nombre):
+        return (silver.groupBy(c.alias("_prev"), *cols).agg(F.sum(hosp).alias("_h"), F.count(F.lit(1)).alias("_n"))
+                .join(F.broadcast(nac), "_prev").join(F.broadcast(mapa), "_prev")
+                .select("_c", *cols, ((F.col("_h") + SUAVIZADO * F.col("_g")) / (F.col("_n") + SUAVIZADO)).alias(nombre)))
+    return (tasa(["UBIGEO"], "terr_tasa_hosp_distrito_prev"),
+            tasa(["DEPARTAMENTO", "PROVINCIA"], "terr_tasa_hosp_provincia_prev"))
 
 
 def historial(silver):
@@ -115,6 +134,10 @@ def historial(silver):
           .withColumn("anios_desde_dx", F.round(anios, 2))
           .withColumn("n_comorbilidades", com)
           .withColumn("dx_en_trimestre", F.coalesce(dx > inicio, F.lit(False)).cast("int")))
+    dist, prov = _tasas_territoriales(silver)
+    df = (df.withColumn("_c", fecha)
+          .join(F.broadcast(dist), ["_c", "UBIGEO"], "left")
+          .join(F.broadcast(prov), ["_c", "DEPARTAMENTO", "PROVINCIA"], "left").drop("_c"))
     return df.fillna(-1.0, subset=HIST_COLS[1:]).fillna("SIN_HISTORIAL", subset=HIST_CAT)
 
 

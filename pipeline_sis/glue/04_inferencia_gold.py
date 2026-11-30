@@ -68,13 +68,17 @@ nuevo, _ = sis_aportes.aplicar(spark, B, nuevo, aportes)
 etiqueta = MODEL_VERSION + (f" + {len(aportes)} aporte(s)" if aportes else "")
 print("Aportes en el modelo:", [a["archivo"] for a in aportes])
 model = PipelineModel.load(f"s3://{B}/models/{MODEL_VERSION}/pipeline/")
-um = spark.read.json(f"s3://{B}/models/{MODEL_VERSION}/metricas/").select("umbral_alto", "umbral_medio").first()
+um = spark.read.json(f"s3://{B}/models/{MODEL_VERSION}/metricas/").first().asDict()
+# Umbrales distintos para afiliados con y sin trimestre anterior (modelos antiguos: uno solo)
+con_hist = F.col("hist_disponible") == 1
+u_alto = F.when(con_hist, um["umbral_alto"]).otherwise(um.get("umbral_alto_sin_historial") or um["umbral_alto"])
+u_medio = F.when(con_hist, um["umbral_medio"]).otherwise(um.get("umbral_medio_sin_historial") or um["umbral_medio"])
 scored = (model.transform(nuevo)
           .withColumn("prob_riesgo", F.round(vector_to_array("probability")[1], 4))
           .withColumn("nivel_riesgo",
                       F.when(F.col("dx_en_trimestre") == 1, "Nuevo diagnóstico")   # fuera del modelo
-                       .when(F.col("prob_riesgo") >= um.umbral_alto, "Alto")
-                       .when(F.col("prob_riesgo") >= um.umbral_medio, "Medio").otherwise("Bajo")))
+                       .when(F.col("prob_riesgo") >= u_alto, "Alto")
+                       .when(F.col("prob_riesgo") >= u_medio, "Medio").otherwise("Bajo")))
 
 # 3) Cruce con catálogo MIMIC (tabla pequeña -> broadcast; técnica de optimización 3.6)
 mimic = spark.read.parquet(f"s3://{B}/gold/metricas_perfil_mimic/")
