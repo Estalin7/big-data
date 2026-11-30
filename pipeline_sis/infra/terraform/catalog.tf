@@ -18,6 +18,7 @@ locals {
         { name = "con_obesidad", type = "double" },
         { name = "con_salud_mental", type = "double" },
         { name = "hospitalizado", type = "int" },
+        { name = "hospitalizado_12m", type = "int" }, # NULL si la ventana de 12 meses no terminó
         { name = "prob_riesgo", type = "double" },
         { name = "nivel_riesgo", type = "string" },
         { name = "tasa_reingreso_30d_ref", type = "double" },

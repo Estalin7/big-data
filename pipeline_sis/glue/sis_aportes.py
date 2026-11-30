@@ -158,6 +158,32 @@ def evaluables(df):
     return df.filter(F.col("dx_en_trimestre") == 0)
 
 
+# ---------- Etiqueta a 12 meses ----------
+# hospitalizado_12m = 1 si el afiliado se hospitaliza en el trimestre del corte o en alguno de los 3 siguientes
+# (cortes dentro de HORIZONTE_DIAS). Las variables siguen midiéndose ANTES del trimestre del corte, así que la
+# predicción se hace al inicio del año que se evalúa. Si la ventana aún no termina en los datos cargados (los 3
+# últimos cortes), la etiqueta queda nula: no se entrena con ella y su KPI queda pendiente.
+HORIZONTE_DIAS = 280            # corte + 3 trimestres (~275 días)
+LABEL_12M = "hospitalizado_12m"
+
+
+def etiqueta_12m(df):
+    """Agrega LABEL_12M a la tabla con TODOS los cortes (necesita los posteriores). Filtrar el corte después."""
+    fecha = F.col("FECHA_CORTE").cast("date")
+    w = (Window.partitionBy("CODIGO_ANONIMIZADO").orderBy(F.datediff(fecha, F.lit("2000-01-01")))
+         .rangeBetween(0, HORIZONTE_DIAS))
+    ultimo = df.agg(F.max(fecha)).first()[0]
+    completo = F.datediff(F.lit(ultimo), fecha) >= 270
+    return df.withColumn(LABEL_12M, F.when(completo, F.max(F.col("hospitalizado").cast("int")).over(w)))
+
+
+def particion_afiliado(df):
+    """Split 70/15/15 por afiliado (no por fila): las etiquetas a 12 meses de cortes vecinos se solapan, y que el
+    mismo afiliado quede en train y test inflaría las métricas."""
+    g = F.abs(F.xxhash64("CODIGO_ANONIMIZADO")) % 100
+    return df.filter(g < 70), df.filter((g >= 70) & (g < 85)), df.filter(g >= 85)
+
+
 # ---------- Historia clínica: prestaciones de los 12 meses anteriores al trimestre (job 06) ----------
 # gold/prestaciones_mes tiene una fila por afiliado y mes. Para cada corte se suman los 12 meses que terminan en el
 # último mes ANTES del trimestre que se predice. Sin atenciones -> 0 (dato real: no se atendió); si la ventana no

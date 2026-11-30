@@ -417,12 +417,14 @@ guardar(rep)
 try:
     # ---------- 1. Base SIS: último corte de Silver (también da el diccionario de territorios) ----------
     silver = spark.read.parquet(f"s3://{B}/silver/sis/afiliados_limpio/")
-    corte = silver.agg(F.max("FECHA_CORTE")).first()[0]
+    # Etiqueta a 12 meses: se compara en el último corte cuya ventana ya terminó (si no hay, el último corte)
+    h = sis_aportes.evaluables(sis_aportes.etiqueta_12m(sis_aportes.historial(silver)))
+    corte = (h.filter(F.col(sis_aportes.LABEL_12M).isNotNull()).agg(F.max("FECHA_CORTE")).first()[0]
+             or silver.agg(F.max("FECHA_CORTE")).first()[0])
     if corte is None:
         raise ValueError("Aún no hay cortes del SIS en Silver: sube primero un corte para poder comparar.")
-    base =(sis_aportes.clinicas(spark, B, sis_aportes.evaluables(sis_aportes.historial(silver))
-                                .filter(F.col("FECHA_CORTE") == corte))
-            .withColumn("label", F.col("hospitalizado").cast("double"))
+    base =(sis_aportes.clinicas(spark, B, h.filter(F.col("FECHA_CORTE") == corte))
+            .withColumn("label", F.coalesce(F.col(sis_aportes.LABEL_12M), F.col("hospitalizado")).cast("double"))
             .dropna(subset=["label"] + CAT_BASE + BIN_BASE + NUM_BASE)
             .withColumn("k_codigo", F.upper(F.trim(F.col("CODIGO_ANONIMIZADO"))))
             .withColumn("k_ubigeo", norm_ubigeo(F.col("UBIGEO")))

@@ -58,7 +58,7 @@ if not pendientes:
 print("Cortes a procesar:", pendientes)
 
 # El historial se calcula sobre todos los cortes (necesita el anterior) y luego se filtran los pendientes
-nuevo = sis_aportes.historial(silver_all).filter(F.col("FECHA_CORTE").cast("string").isin(pendientes))
+nuevo = sis_aportes.etiqueta_12m(sis_aportes.historial(silver_all)).filter(F.col("FECHA_CORTE").cast("string").isin(pendientes))
 nuevo = sis_aportes.clinicas(spark, B, nuevo)   # historia clínica de los 12 meses previos (prestaciones SIS)
 for c in BIN_COLS + ["EDAD"]:
     nuevo = nuevo.withColumn(c, F.col(c).cast("double"))
@@ -95,15 +95,15 @@ fact = (scored
         .withColumn("modelo_version", F.lit(etiqueta))
         .withColumn("fecha_proceso", F.current_timestamp())
         .select("CODIGO_ANONIMIZADO", "territorio_id", "perfil_id", "grupo_edad", "sexo_norm", "tipo_dm_cod",
-                *BIN_COLS, "hospitalizado", "prob_riesgo", "nivel_riesgo",
+                *BIN_COLS, "hospitalizado", sis_aportes.LABEL_12M, "prob_riesgo", "nivel_riesgo",
                 "tasa_reingreso_30d_ref", "estancia_media_ref", "sin_ref_mimic",
                 "modelo_version", "fecha_proceso", F.col("FECHA_CORTE").cast("date").alias("fecha_corte")))
 fact.write.mode("overwrite").partitionBy("fecha_corte").parquet(FACT)
 
 # 4b) KPI de valor: si el SIS hace seguimiento solo al grupo de riesgo alto, ¿qué parte de las hospitalizaciones
-#     del trimestre alcanza? lift = % de hospitalizaciones captadas / % de afiliados revisados (azar = 1).
+#     de los 12 meses siguientes alcanza? En los últimos cortes la ventana no terminó: hospitalizados y tasas = NULL. lift = % de hospitalizaciones captadas / % de afiliados revisados (azar = 1).
 #     Se mide sobre la población del modelo; los diagnosticados en el trimestre se cuentan aparte (nuevos_dx).
-hosp, alto = F.col("hospitalizado") == 1, F.col("nivel_riesgo") == "Alto"
+hosp, alto = F.col(sis_aportes.LABEL_12M) == 1, F.col("nivel_riesgo") == "Alto"
 nuevo_dx = F.col("nivel_riesgo") == "Nuevo diagnóstico"
 pct = lambda a, b: F.round(100 * F.col(a) / F.col(b), 2)
 kpi = (spark.read.parquet(FACT).filter(F.col("fecha_corte").cast("string").isin(pendientes))

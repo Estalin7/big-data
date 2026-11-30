@@ -2,8 +2,10 @@
 positivos y 30 % de los negativos); gana el de mejor AUC-PR en validación entre los afiliados con trimestre anterior.
 Umbral elegido en validación (max F2) y métricas en test, para todos y para los que tienen historial.
 
-Variable objetivo (OE03 del informe): hospitalizado = 1 si el afiliado tuvo al menos una atención hospitalaria
-en el trimestre (CANT_ATENCIONES_HOSP > 0). Es el evento de la línea base: 8 185 de 539 286 (1.52 %).
+Variable objetivo: hospitalizado_12m = 1 si el afiliado tiene al menos una atención hospitalaria (CANT_ATENCIONES_HOSP
+> 0) en el trimestre del corte o en alguno de los 3 siguientes (sis_aportes.etiqueta_12m), ~3.4 % por corte. Antes
+se predecía solo el trimestre (~1 %); el horizonte anual es el habitual en la literatura y da más casos positivos.
+Solo se entrena con cortes cuya ventana de 12 meses ya está completa. Split por afiliado (sis_aportes.particion_afiliado).
 Fuga de información: CANT_ATENCIONES_HOSP, DIAS_HOSP, VALOR_NETO_HOSP, CANT_ATENCIONES, VALOR_NETO y
 NIVEL_ULT_ATE describen la atención del MISMO trimestre (incluida la hospitalización), por eso no son predictores.
 Modelo base del informe (4.2): regresión logística. Este Random Forest es el candidato a modelo definitivo (4.3).
@@ -37,7 +39,7 @@ job.init(args["JOB_NAME"], args)
 spark.sparkContext._jsc.hadoopConfiguration().set(
     "mapred.output.committer.class", "org.apache.hadoop.mapred.FileOutputCommitter")
 
-LABEL_COL = "hospitalizado"                       # derivada en el job 01; nunca se usa como feature
+LABEL_COL = sis_aportes.LABEL_12M                  # derivada de hospitalizado (job 01); nunca es feature
 CAT_COLS  = ["grupo_edad", "sexo_norm", "tipo_dm_cod", "DEPARTAMENTO"]
 BIN_COLS  = ["con_hipertension", "con_obesidad", "con_salud_mental"]
 NUM_COLS  = ["EDAD"]
@@ -46,7 +48,8 @@ MODEL_VERSION = "rf_riesgo_sis_v1"
 MODEL_PATH = f"s3://{B}/models/{MODEL_VERSION}/pipeline/"
 # Historial del trimestre anterior (uso de servicios y hospitalización previa): el predictor más fuerte
 # Solo afiliados ya diagnosticados al inicio del trimestre (los diagnosticados durante él serían fuga)
-df = (sis_aportes.evaluables(sis_aportes.historial(spark.read.parquet(f"s3://{B}/silver/sis/afiliados_limpio/")))
+silver = spark.read.parquet(f"s3://{B}/silver/sis/afiliados_limpio/")
+df = (sis_aportes.evaluables(sis_aportes.etiqueta_12m(sis_aportes.historial(silver)))
       .withColumn("label", F.col(LABEL_COL).cast("double"))
       .dropna(subset=["label"] + CAT_COLS + BIN_COLS + NUM_COLS))
 for c in BIN_COLS + NUM_COLS:
@@ -62,13 +65,13 @@ print(f"Aportes incorporados: {[a['archivo'] for a in aportes]} -> {len(AP_COLS)
 
 CAT_COLS = CAT_COLS + sis_aportes.HIST_CAT
 
-# Split 70/15/15 (entrenamiento / validación para elegir algoritmo y umbral / test final)
-train, val, test = df.randomSplit([0.70, 0.15, 0.15], seed=42)
+# Split 70/15/15 por afiliado (entrenamiento / validación para elegir algoritmo y umbral / test final)
+train, val, test = sis_aportes.particion_afiliado(df)
 val, test = val.cache(), test.cache()
 
-# Entrenamiento con todos los positivos y una muestra de negativos (evento raro: ~1.4 %). Acelera el ajuste sin
+# Entrenamiento con todos los positivos y una muestra de negativos (evento raro: ~3.4 %). Acelera el ajuste sin
 # perder casos; las probabilidades se desplazan, pero el umbral se elige después en validación sin muestrear.
-FRAC_NEG = 0.10          # con 12 cortes hay ~8 M de registros: 10 % de negativos basta (~1 M filas)
+FRAC_NEG = 0.15          # 9 cortes con etiqueta completa (~5.6 M registros): ~0.6 M negativos
 train = train.sampleBy("label", {1.0: 1.0, 0.0: FRAC_NEG}, seed=42).cache()
 n = train.count()
 n_pos = train.filter("label = 1").count()
@@ -186,7 +189,7 @@ sis_aportes.guardar_registro(s3, B, aportes, key=f"models/{MODEL_VERSION}/aporte
 ahora = datetime.datetime.now(datetime.timezone.utc)
 hist = {"fecha_entrenamiento": ahora.strftime("%Y-%m-%d %H:%M:%S"), "modelo": MODEL_VERSION,
         "n_aportes": len(aportes),
-        "aportes": "historial trimestral" + "".join(" + " + a["archivo"] for a in aportes),
+        "aportes": "horizonte 12 meses + historial + prestaciones" + "".join(" + " + a["archivo"] for a in aportes),
         "n_variables": len(CAT_COLS) + len(BIN_COLS) + len(NUM_COLS), "cortes": n_cortes,
         "auc_pr": float(metrics["auc_pr"]), "auc_roc": float(metrics["auc_roc"]), "recall": float(rc),
         "precision": float(p), "f2": float(f2), "umbral_alto": float(best_t), "algoritmo": ALGORITMO,
