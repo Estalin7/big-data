@@ -351,3 +351,15 @@ Se ejecuta al hacer push a `main` en los directorios de infraestructura, Glue, f
 - Publica la salida `site_url` con la URL del frontend.
 
 El repositorio también incluye `run-job.yml`, un flujo manual para iniciar jobs Glue individuales y esperar su estado.
+
+## Limpieza y trazabilidad
+
+- Los recursos administrados por Terraform pueden eliminarse con:
+
+```bash
+terraform -chdir=pipeline_sis/infra/terraform destroy
+```
+
+- El script de bootstrap debe destruirse por separado después de liberar el backend remoto.
+- Las referencias de datos, particiones, artefactos y reportes deben conservarse para auditoría.
+- Toda ejecución y versión de modelo debe identificarse por su corte, script Glue, modelo aplicado y fecha de proceso.
