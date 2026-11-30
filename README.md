@@ -268,3 +268,86 @@ En GitHub, configure el Environment `production` y las variables:
 
 Configure el Secret `ACCESS_CODE` con al menos ocho caracteres.
 
+### 5. Despliegue de infraestructura
+
+Desde la raíz del repositorio:
+
+```bash
+terraform -chdir=pipeline_sis/infra/terraform init \
+  -backend-config="bucket=BUCKET_UNICO_DE_ESTADO" \
+  -backend-config="key=sis/terraform.tfstate" \
+  -backend-config="region=us-east-1" \
+  -backend-config="use_lockfile=true"
+
+terraform -chdir=pipeline_sis/infra/terraform plan
+terraform -chdir=pipeline_sis/infra/terraform apply
+terraform -chdir=pipeline_sis/infra/terraform output site_url
+```
+
+`TF_VAR_access_code` debe estar disponible para plan y apply. Ejemplo local:
+
+```bash
+export TF_VAR_access_code="CODIGO_DE_ACCESO"
+export TF_VAR_alert_email="correo@example.com"
+```
+
+El despliegue crea el lago, el catálogo, los jobs Glue, la API, el frontend y la orquestación.
+
+### 6. Carga y ejecución del pipeline
+
+1. Cargue los tres archivos MIMIC autorizados a `raw/mimic/hosp/`:
+   - `patients`
+   - `admissions`
+   - `diagnoses_icd`
+2. Ejecute el job `02_metricas_mimic` una vez para construir `gold/metricas_perfil_mimic/`.
+3. Cargue el CSV SIS a `raw/sis/afiliados/` con el nombre y fecha de corte definidos por la aplicación.
+
+Durante una instalación desde cero, conserve este orden estricto:
+
+| Orden | Job AWS Glue | Resultado |
+|---|---|---|
+| 01 | `sis-01-ingesta-silver` | Limpieza del corte SIS y escritura en Silver |
+| 02 | `sis-02-metricas-mimic` | Métricas agregadas de perfiles MIMIC |
+| 03 | `sis-03-entrenamiento-modelo` | Entrenamiento y selección del modelo |
+| 04 | `sis-04-inferencia-gold` | Tabla de riesgo Gold por afiliado |
+| 05 | `sis-05-evaluar-dataset` | Evaluación opcional de datos adicionales |
+
+Para nuevos cortes SIS, el flujo automático EventBridge → Step Functions ejecuta ingesta e inferencia. El entrenamiento completo (`03`) y el cálculo inicial de perfiles MIMIC (`02`) se realizan una vez o cuando cambian los datos autorizados.
+
+Los jobs pueden iniciarse manualmente desde el workflow `run-job.yml` o mediante `aws glue start-job-run`.
+
+### 7. Entorno local de desarrollo (mock)
+
+El frontend puede probarse sin AWS mediante el servidor mock:
+
+```bash
+python3 pipeline_sis/web/dev/mock_server.py
+```
+
+Abra `http://localhost:8765` y use el código predeterminado `demo1234`. El puerto puede cambiarse con `PORT` y el código con `ACCESS_CODE`.
+
+El mock simula el estado de cargas, Step Functions y evaluaciones. No es un reemplazo del backend AWS ni escribe datos en Amazon S3.
+
+## CI/CD y automatización
+
+### `ci.yml`
+
+Se ejecuta en Pull Requests y pushes que no sean a `main`:
+
+- Instala Ruff y valida Python en `pipeline_sis/glue` y `pipeline_sis/app`.
+- Compila los archivos Python para verificar sintaxis.
+- Inicializa Terraform sin backend y ejecuta `terraform validate`.
+- Ejecuta `terraform plan` en Pull Requests originados dentro del mismo repositorio.
+- El plan requiere las variables AWS y puede omitir credenciales en forks.
+
+### `deploy.yml`
+
+Se ejecuta al hacer push a `main` en los directorios de infraestructura, Glue, frontend y aplicación:
+
+- Configura credenciales AWS mediante OIDC/IAM, sin claves de acceso de larga duración.
+- Inicializa el backend remoto de Terraform.
+- Genera un plan y lo aplica en el Environment `production`.
+- Permite aprobación manual si el Environment tiene revisores configurados.
+- Publica la salida `site_url` con la URL del frontend.
+
+El repositorio también incluye `run-job.yml`, un flujo manual para iniciar jobs Glue individuales y esperar su estado.
